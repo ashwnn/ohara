@@ -168,11 +168,16 @@ func restrictTaskRanks(items []MemoryItem, p PackParams) {
 		hits[item.ID] = matchingTerms(item, terms)
 		best = max(best, hits[item.ID])
 	}
+	cutoff := taskEvidenceThreshold(minimum, best)
 	for id := range p.taskRanks {
-		if hits[id] < best {
+		if hits[id] < cutoff {
 			delete(p.taskRanks, id)
 		}
 	}
+}
+
+func taskEvidenceThreshold(minimum, best int) int {
+	return max(minimum, (best+1)/2)
 }
 
 func taskCandidateEligible(item MemoryItem, p PackParams) bool {

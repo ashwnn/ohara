@@ -38,7 +38,7 @@ func TestHybridFallbackPrefersSpecificFix(t *testing.T) {
 	}
 }
 
-func TestSparseFallbackAbstains(t *testing.T) {
+func TestTaskPackSparseFallbackAbstains(t *testing.T) {
 	s := newTestStore(t)
 	s.cfg.RetrievalMode = "fts5"
 	if _, err := s.BulkSeedMemories([]BulkSeedMemoryParams{
@@ -54,9 +54,41 @@ func TestSparseFallbackAbstains(t *testing.T) {
 		{"fix typography", 0}, {"distributed stream processing notes", 0}, {"migrate decimal compiler plugin", 0},
 		{"fix rounding", 1}, {"ledger rounding regression", 1}, {"decimal", 1},
 	} {
-		items, err := s.SearchMemories(tc.query, "ledger", "", "", "", "", 5, "")
-		if err != nil || len(items) != tc.want {
-			t.Errorf("%q returned %v err=%v", tc.query, memoryItemIDs(items), err)
+		pack, err := s.BuildPack(PackParams{ProjectID: "ledger", Task: tc.query})
+		if err != nil {
+			t.Errorf("%q: %v", tc.query, err)
+			continue
+		}
+		if (tc.want == 0 && len(pack.MemoryItems) != 0) || (tc.want > 0 && len(pack.MemoryItems) == 0) {
+			t.Errorf("%q returned %v, want nonempty=%t", tc.query, memoryItemIDs(pack.MemoryItems), tc.want > 0)
+		}
+	}
+}
+
+func TestSearchSparseFallbackReturnsRelevantMemory(t *testing.T) {
+	s := newTestStore(t)
+	s.cfg.RetrievalMode = "fts5"
+	ids, err := s.BulkSeedMemories([]BulkSeedMemoryParams{
+		{ProjectID: "ledger", Kind: MemoryKindDecision, Title: "SQLite build", Body: "SQLite with FTS5 for search, pure-Go only. No CGO."},
+		{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Round amounts", Body: "Use decimal arithmetic."},
+		{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Queue receipts", Body: "Drop delivered messages."},
+		{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Database schema", Body: "Retry stalled migrations."},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"What is the policy on CGO?", "What is Ohara's policy on CGO?"} {
+		items, err := s.SearchMemories(query, "ledger", "", "", "", "", 10, "")
+		if err != nil {
+			t.Errorf("%q: %v", query, err)
+			continue
+		}
+		found := false
+		for _, item := range items {
+			found = found || item.ID == ids[0]
+		}
+		if !found {
+			t.Errorf("%q returned %v, want CGO memory %d", query, memoryItemIDs(items), ids[0])
 		}
 	}
 }

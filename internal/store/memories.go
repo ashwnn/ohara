@@ -844,7 +844,6 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 	if len(items) == 0 && ftsFallbackQuery != "" && ftsFallbackQuery != ftsQuery {
 		fallbackItems, fallbackErr := runFTS(ftsFallbackQuery, max(30, limit*6))
 		if fallbackErr == nil {
-			fallbackItems = filterSparseFallback(fallbackItems, rawFTSQuery)
 			minTermHits := 1
 			if len(fallbackTerms) >= 12 {
 				minTermHits = 2
@@ -1036,26 +1035,6 @@ func matchingTerms(item MemoryItem, terms map[string][]string) int {
 		}
 	}
 	return hits
-}
-
-func filterSparseFallback(items []MemoryItem, raw string) []MemoryItem {
-	terms := queryTerms(raw)
-	if len(terms) < 2 {
-		return items
-	}
-	minHits := 1
-	if len(terms) >= 4 {
-		minHits = 2
-	}
-	for _, verb := range []string{"add", "fix", "implement", "update", "change", "use", "make"} {
-		delete(terms, verb)
-	}
-	for _, item := range items {
-		if matchingTerms(item, terms) >= minHits {
-			return items
-		}
-	}
-	return nil
 }
 
 func buildFallbackTerms(raw string) []string {
