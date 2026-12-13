@@ -771,7 +771,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		       mi.access_count, mi.last_accessed, mi.valid_from, mi.valid_to, mi.superseded_at, mi.session_id, mi.trust_level,
 		       mi.ingested_at, mi.written_by,
 		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from,
-		       (1.0 / (1.0 + fts.rank))
+		       (1.0 - fts.rank)
 		       * CASE mi.kind
 				WHEN 'decision' THEN 1.5
 				WHEN 'procedure' THEN 1.4
