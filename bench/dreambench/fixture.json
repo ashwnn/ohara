@@ -1,0 +1,1209 @@
+{
+  "description": "DreamBench: coding-agent memory retrieval under vocabulary gaps, unretired contradictions, facts buried in long session transcripts, and out-of-domain requests. Queries were written by hand before any dreaming output existed. Each query belongs to the dev split (may be used for tuning) or the test split (held out; run only for final reporting).",
+  "project": "harbor",
+  "memories": [
+    {
+      "key": "m01",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Queue choice for shipment events",
+      "body": "Shipment status events go through NATS JetStream. We rejected Kafka because ops did not want to run ZooKeeper.",
+      "updated_days_ago": 120
+    },
+    {
+      "key": "m02",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Money representation",
+      "body": "Store monetary amounts as int64 minor units (cents). Never use float64 for prices.",
+      "updated_days_ago": 200
+    },
+    {
+      "key": "m03",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Tenant isolation",
+      "body": "Every query on carrier tables must include org_id in the WHERE clause; this is enforced by the sqlc wrapper in internal/db.",
+      "updated_days_ago": 150
+    },
+    {
+      "key": "m04",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "API versioning",
+      "body": "Public REST endpoints are versioned in the URL path (/v2/...). Header-based versioning was dropped.",
+      "updated_days_ago": 90
+    },
+    {
+      "key": "m05",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Auth tokens",
+      "body": "Access tokens are PASETO v4.local with a 15 minute lifetime; refresh tokens rotate on every use.",
+      "updated_days_ago": 60
+    },
+    {
+      "key": "m06",
+      "kind": "decision",
+      "classification": "tactical",
+      "title": "Feature flags",
+      "body": "Use the in-house flagd sidecar. Flags are evaluated server-side only and are never shipped to the browser bundle.",
+      "updated_days_ago": 45
+    },
+    {
+      "key": "m07",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Timezones",
+      "body": "Persist all timestamps in UTC; convert to the warehouse local zone only in the presentation layer.",
+      "updated_days_ago": 300
+    },
+    {
+      "key": "m08",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "ID format",
+      "body": "Primary keys are ULIDs generated in the application, not database sequences.",
+      "updated_days_ago": 280
+    },
+    {
+      "key": "m09",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Label PDF blank pages",
+      "body": "Carrier label PDFs rendered blank on Safari because the Content-Type lacked a charset and the response was chunked; fixed by streaming application/pdf with a Content-Length.",
+      "updated_days_ago": 30
+    },
+    {
+      "key": "m10",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Duplicate pickup bookings",
+      "body": "Double-clicking Book Pickup created two bookings; added an Idempotency-Key header that the bookings handler checks.",
+      "updated_days_ago": 25
+    },
+    {
+      "key": "m11",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Rate limiter leak",
+      "body": "Per-IP token buckets were never evicted and memory grew until OOM; added an LRU cap of 50k entries.",
+      "updated_days_ago": 40
+    },
+    {
+      "key": "m12",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Geocoder timeout cascade",
+      "body": "Slow geocoding calls held DB transactions open; moved the geocoder call before BEGIN.",
+      "updated_days_ago": 35
+    },
+    {
+      "key": "m13",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Flaky invoice test",
+      "body": "TestInvoiceTotals failed near midnight UTC because it used time.Now; inject a fixed clock instead.",
+      "updated_days_ago": 20
+    },
+    {
+      "key": "m14",
+      "kind": "bugfix",
+      "classification": "tactical",
+      "title": "Webhook signature mismatch",
+      "body": "Stripe webhook verification failed after middleware re-encoded the JSON body; verify against the raw bytes.",
+      "updated_days_ago": 15
+    },
+    {
+      "key": "m15",
+      "kind": "procedure",
+      "classification": "foundational",
+      "title": "Rotating the carrier API keys",
+      "body": "Generate the new key in the carrier portal, add it to Vault under harbor/carriers/<name>, deploy, then revoke the old key after 24h.",
+      "trigger_condition": "When a carrier credential must be rotated",
+      "updated_days_ago": 100
+    },
+    {
+      "key": "m16",
+      "kind": "procedure",
+      "classification": "foundational",
+      "title": "Running migrations in prod",
+      "body": "Apply migrations with make migrate-prod from the bastion only. Take a snapshot first, and never run destructive DDL in the same release as the code that stops using the column.",
+      "trigger_condition": "When applying migrations to production",
+      "updated_days_ago": 110
+    },
+    {
+      "key": "m17",
+      "kind": "procedure",
+      "classification": "tactical",
+      "title": "Releasing the mobile driver app",
+      "body": "Bump the build number, tag driver-vX.Y.Z, and let the Fastlane lane upload to TestFlight; the production rollout is staged at 10%.",
+      "trigger_condition": "When releasing the driver app",
+      "updated_days_ago": 50
+    },
+    {
+      "key": "m18",
+      "kind": "procedure",
+      "classification": "tactical",
+      "title": "Reproducing a carrier sandbox outage",
+      "body": "Point CARRIER_BASE_URL at the local wiremock stubs in testdata/carriers and replay the recorded fixtures.",
+      "trigger_condition": "When a carrier sandbox is down",
+      "updated_days_ago": 70
+    },
+    {
+      "key": "m19",
+      "kind": "pattern",
+      "classification": "foundational",
+      "title": "Error wrapping",
+      "body": "Wrap errors with fmt.Errorf and %w at each boundary; handlers map sentinel errors to HTTP status in one place, internal/httpx/errors.go.",
+      "updated_days_ago": 160
+    },
+    {
+      "key": "m20",
+      "kind": "pattern",
+      "classification": "foundational",
+      "title": "Background jobs",
+      "body": "Long work goes through the river job queue backed by Postgres; HTTP handlers must return within 2 seconds.",
+      "updated_days_ago": 130
+    },
+    {
+      "key": "m21",
+      "kind": "pattern",
+      "classification": "foundational",
+      "title": "Config loading",
+      "body": "Configuration comes only from environment variables parsed once at startup into a typed struct; no config files in containers.",
+      "updated_days_ago": 210
+    },
+    {
+      "key": "m22",
+      "kind": "pattern",
+      "classification": "tactical",
+      "title": "Testing database code",
+      "body": "Integration tests run against a throwaway Postgres container via testcontainers; unit tests use the fake repository.",
+      "updated_days_ago": 80
+    },
+    {
+      "key": "m23",
+      "kind": "config",
+      "classification": "tactical",
+      "title": "Connection pool sizing",
+      "body": "pgx pool max_conns=20 per pod; the database allows 200 connections total across 8 pods plus admin headroom.",
+      "updated_days_ago": 55
+    },
+    {
+      "key": "m24",
+      "kind": "config",
+      "classification": "tactical",
+      "title": "CORS origins",
+      "body": "Only app.harbor.example and the Vercel preview domain are allowed origins.",
+      "updated_days_ago": 65
+    },
+    {
+      "key": "m25",
+      "kind": "user_preference",
+      "classification": "foundational",
+      "title": "Code review style",
+      "body": "The maintainer prefers small PRs under 400 lines and wants a screenshot for any UI change.",
+      "updated_days_ago": 140
+    },
+    {
+      "key": "m26",
+      "kind": "glossary",
+      "classification": "foundational",
+      "title": "What a leg is",
+      "body": "A leg is one carrier-handled segment of a shipment; multi-leg shipments change carriers at a hub.",
+      "updated_days_ago": 250
+    },
+    {
+      "key": "m27",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "DHL sandbox quirk",
+      "body": "The DHL sandbox returns HTTP 200 with an error object in the body for invalid postcodes.",
+      "updated_days_ago": 28
+    },
+    {
+      "key": "m28",
+      "kind": "postmortem",
+      "classification": "foundational",
+      "title": "March checkout outage",
+      "body": "Checkout failed for 40 minutes when the tax provider rate-limited us; we now cache tax quotes for 10 minutes and fail open to the last quote.",
+      "updated_days_ago": 95
+    },
+    {
+      "key": "s1_old",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Session storage",
+      "body": "Store web sessions in Redis with a 7 day TTL.",
+      "updated_days_ago": 400
+    },
+    {
+      "key": "s1_new",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Session storage",
+      "body": "Web sessions moved to signed stateless cookies; Redis is no longer used for sessions.",
+      "updated_days_ago": 30
+    },
+    {
+      "key": "s2_old",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Search backend",
+      "body": "Product search uses Elasticsearch 7.",
+      "updated_days_ago": 380
+    },
+    {
+      "key": "s2_new",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Search backend",
+      "body": "Search migrated to Postgres full-text search with pg_trgm; the Elasticsearch cluster was decommissioned.",
+      "updated_days_ago": 40
+    },
+    {
+      "key": "s3_old",
+      "kind": "config",
+      "classification": "tactical",
+      "title": "Log retention",
+      "body": "Keep application logs for 90 days in Loki.",
+      "updated_days_ago": 300
+    },
+    {
+      "key": "s3_new",
+      "kind": "config",
+      "classification": "tactical",
+      "title": "Log retention",
+      "body": "Log retention reduced to 30 days in Loki to cut storage costs.",
+      "updated_days_ago": 20
+    },
+    {
+      "key": "s4_old",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Frontend state management",
+      "body": "Use Redux Toolkit for client state.",
+      "updated_days_ago": 350
+    },
+    {
+      "key": "s4_new",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Frontend state management",
+      "body": "Replaced Redux with TanStack Query for server state and plain React context for UI state.",
+      "updated_days_ago": 60
+    },
+    {
+      "key": "s5_old",
+      "kind": "pattern",
+      "classification": "tactical",
+      "title": "Retry policy for carrier calls",
+      "body": "Retry carrier HTTP calls 3 times with a fixed 1s delay.",
+      "updated_days_ago": 260
+    },
+    {
+      "key": "s5_new",
+      "kind": "pattern",
+      "classification": "tactical",
+      "title": "Retry policy for carrier calls",
+      "body": "Carrier calls retry up to 5 times with exponential backoff and full jitter, capped at 30s.",
+      "updated_days_ago": 35
+    },
+    {
+      "key": "s6_old",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Deploy target",
+      "body": "Services deploy to EC2 instances with Ansible.",
+      "updated_days_ago": 420
+    },
+    {
+      "key": "s6_new",
+      "kind": "decision",
+      "classification": "foundational",
+      "title": "Deploy target",
+      "body": "Services deploy to ECS Fargate via Terraform; the Ansible playbooks are archived.",
+      "updated_days_ago": 75
+    },
+    {
+      "key": "t1",
+      "kind": "discovery",
+      "classification": "observational",
+      "session_id": "sess-manifest",
+      "title": "Session notes: manifest export work",
+      "updated_days_ago": 12,
+      "body": "Started the morning by reviewing yesterday's standup notes. Mia asked whether the new onboarding checklist was ready; it is not, I will pick it up Thursday. Then spent about an hour reading through the warehouse dashboard requirements again because the product doc changed the column order for the dispatch view. Nothing blocking there. Around eleven I switched to the ticket about the manifest export taking almost a minute for large warehouses. First guess was the CSV writer buffering everything in memory, so I added a streaming writer, but timings barely moved. Profiling showed thousands of tiny queries: the culprit was an N+1 query in ManifestLines, which loaded each line's parcel row separately. Fixed it with a single JOIN and added an index on (manifest_id, position). Export for the biggest warehouse dropped from 52 seconds to under 3. After lunch I paired with Omar on the flaky staging deploy; it turned out to be an expired registry token, he rotated it. Ended the day updating the API docs for the quote endpoint and answering two support questions about invoice PDFs. Tomorrow: finish the onboarding checklist and look at the dispatch view column order with design. Earlier in the week I had also cleaned up the warehouse seed data so local environments stop showing the demo tenant twice, and I spent some time in the design channel discussing whether the dispatch view should group parcels by route or by driver; no decision yet. I reviewed two pull requests from the contractors: one adds pagination to the carrier list endpoint, the other renames a few template partials. Both were fine after small comments about naming. There was also a short conversation with support about a customer who wanted their manifest emailed nightly instead of downloaded; we parked it as a feature request. Late in the afternoon I noticed the local test suite takes over four minutes now, mostly because of the PDF rendering tests, and filed a ticket to look at parallelising them. I also updated my notes on the quote endpoint pagination so the next person does not have to rediscover the cursor format."
+    },
+    {
+      "key": "t2",
+      "kind": "discovery",
+      "classification": "observational",
+      "session_id": "sess-ops",
+      "title": "Session notes: ops onboarding call",
+      "updated_days_ago": 18,
+      "body": "Joined the ops onboarding call with Priya, Dan and two new contractors. Most of the first half hour was a tour of the Grafana boards: request latency by route, queue depth for shipment events, and the carrier error budget panel that turns red when any carrier exceeds two percent failures. Dan walked through how deploys are announced in the releases channel and asked everyone to stop deploying on Friday afternoons. We then went over the incident process. The on-call pager rotation is weekly and hands over on Mondays at 09:00 Pacific. If a page is not acknowledged within 15 minutes it escalates to Priya, and after another 15 minutes to the engineering manager. Runbooks live in the ops wiki under Incidents; each alert should link to one, and three alerts currently do not. Somebody asked about holiday coverage; Priya said swaps are fine as long as they are recorded in PagerDuty a week ahead. The last part of the call was about cost: the observability bill went up after we started shipping debug logs from the driver app, and Dan wants those sampled. Action items: add runbook links for the three alerts, sample driver app debug logs, and set up PagerDuty accounts for the contractors. Before the call I had skimmed the previous quarter's incident review, which mostly covered the checkout outage and a smaller blip in label printing. During the call Priya also shared her screen to show where the status page is managed and reminded everyone that customer-facing updates go through support rather than engineering. One of the contractors asked about laptop setup, and Dan pointed to the onboarding repository with the bootstrap script and the list of required VPN profiles. We briefly discussed whether staging should page anyone at all; the consensus was no, staging alerts go to a channel only. There was a tangent about naming conventions for dashboards that took longer than it should have. After the call I created tickets for each action item, assigned the runbook links to myself, and asked Dan for the sampling rate he had in mind for the driver app logs. He suggested starting at ten percent and revisiting after two weeks."
+    },
+    {
+      "key": "t3",
+      "kind": "discovery",
+      "classification": "observational",
+      "session_id": "sess-pricing",
+      "title": "Session notes: pricing sync",
+      "updated_days_ago": 9,
+      "body": "Pricing sync with Lena from finance and Raj from the carrier partnerships team. We started with the quarterly review of quote accuracy: quotes were within one percent of the final invoice for ninety four percent of shipments, slightly better than last quarter. Raj explained that two regional carriers are renegotiating their oversize parcel tiers, so the oversize table should stay configurable rather than hard coded. Lena raised the question of how the fuel surcharge is computed, since customers keep asking support why it changes. Raj confirmed the fuel surcharge is recalculated every Wednesday from the DOE weekly diesel price index, and the new percentage applies to quotes created from Thursday onward. We agreed to show the effective surcharge percentage on the quote page with a tooltip explaining the weekly update. There was a long side discussion about whether to round quotes to the nearest ten cents; finance prefers exact cents, so we keep exact cents. Finally we talked about currency support for Canadian customers, which is out of scope until next half. Action items: make the oversize table configurable, add the surcharge tooltip, and draft a support macro explaining the weekly fuel update. Before the meeting I pulled the last three months of quote versus invoice data into a spreadsheet so we could look at outliers together. Most of the large differences came from address corrections after pickup, which is a separate problem owned by the operations team. Lena also asked for the quote export to include the carrier service level, which is a small change in the reporting query. Raj mentioned that one carrier will start charging for residential delivery attempts after the second failed attempt, which might need a new line item later; we noted it but did not plan work. We spent a few minutes on the naming of surcharge line items on invoices, since finance and the product team use different labels, and agreed to align on the finance terminology. After the meeting I wrote up the notes, shared them in the pricing channel, and created three tickets for the action items with links back to the notes."
+    },
+    {
+      "key": "d01",
+      "kind": "discovery",
+      "classification": "observational",
+      "title": "Kafka throughput benchmark",
+      "body": "Measured 120k messages per second on a 3-broker cluster during the evaluation spike.",
+      "updated_days_ago": 125
+    },
+    {
+      "key": "d02",
+      "kind": "pattern",
+      "classification": "tactical",
+      "title": "Currency display",
+      "body": "Format prices with Intl.NumberFormat in the browser using the user's locale.",
+      "updated_days_ago": 70
+    },
+    {
+      "key": "d03",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Org settings page",
+      "body": "The org settings page lets admins rename the organization and upload a logo.",
+      "updated_days_ago": 33
+    },
+    {
+      "key": "d04",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Old v1 endpoints",
+      "body": "A few partners still call /v1/quotes; that traffic is logged in the deprecation dashboard.",
+      "updated_days_ago": 22
+    },
+    {
+      "key": "d05",
+      "kind": "config",
+      "classification": "tactical",
+      "title": "Password policy",
+      "body": "Minimum password length is 12 characters with a breached-password check.",
+      "updated_days_ago": 77
+    },
+    {
+      "key": "d06",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Label printer models",
+      "body": "Warehouses use Zebra ZD421 thermal printers at 203 dpi.",
+      "updated_days_ago": 44
+    },
+    {
+      "key": "d07",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Pickup windows",
+      "body": "Carriers accept pickup requests until 15:00 local time on business days.",
+      "updated_days_ago": 27
+    },
+    {
+      "key": "d08",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Tax provider contract",
+      "body": "Our tax provider plan includes 2 million quote calls per month.",
+      "updated_days_ago": 88
+    },
+    {
+      "key": "d09",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Redis memory usage",
+      "body": "The cache Redis instance sits at 2.1 GB used of 4 GB.",
+      "updated_days_ago": 14
+    },
+    {
+      "key": "d10",
+      "kind": "discovery",
+      "classification": "tactical",
+      "title": "Driver app crash reports",
+      "body": "Crashlytics groups driver app crashes by build number and OS version.",
+      "updated_days_ago": 19
+    }
+  ],
+  "noise": {
+    "count": 200,
+    "subjects": [
+      "dashboard tile",
+      "sprint retro",
+      "design review",
+      "lint run",
+      "dependency bump",
+      "docs page",
+      "standup",
+      "storybook story",
+      "icon set",
+      "analytics event",
+      "copy change",
+      "accessibility audit",
+      "onboarding email",
+      "release note",
+      "tooltip text"
+    ],
+    "templates": [
+      "Updated the {subject} for week {n}; no follow-up needed.",
+      "Discussed the {subject} with the team; decided to revisit item {n} next sprint.",
+      "Cleaned up the {subject} backlog; closed {n} stale tickets.",
+      "Reviewed the {subject} checklist and fixed {n} typos."
+    ]
+  },
+  "queries": [
+    {
+      "id": "q01d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "which message broker carries delivery state changes?",
+      "gold": [
+        "m01"
+      ]
+    },
+    {
+      "id": "q01t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "why didn't we pick the log-based streaming platform for tracking updates?",
+      "gold": [
+        "m01"
+      ]
+    },
+    {
+      "id": "q02d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how should I hold currency values in structs?",
+      "gold": [
+        "m02"
+      ]
+    },
+    {
+      "id": "q02t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "is it ok to use floating point for what a product costs?",
+      "gold": [
+        "m02"
+      ]
+    },
+    {
+      "id": "q03d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do we stop one customer seeing another company's data?",
+      "gold": [
+        "m03"
+      ]
+    },
+    {
+      "id": "q03t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "multi-tenancy guard for SQL against shipping provider records",
+      "gold": [
+        "m03"
+      ]
+    },
+    {
+      "id": "q04d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do clients pick an API revision?",
+      "gold": [
+        "m04"
+      ]
+    },
+    {
+      "id": "q04t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "where does the version number go for the public HTTP interface?",
+      "gold": [
+        "m04"
+      ]
+    },
+    {
+      "id": "q05d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how long do login credentials stay valid?",
+      "gold": [
+        "m05"
+      ]
+    },
+    {
+      "id": "q05t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "what format do we issue to signed-in users and how are renewals handled?",
+      "gold": [
+        "m05"
+      ]
+    },
+    {
+      "id": "q06d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "can the web frontend read toggle states directly?",
+      "gold": [
+        "m06"
+      ]
+    },
+    {
+      "id": "q06t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how are gradual rollouts of new functionality controlled?",
+      "gold": [
+        "m06"
+      ]
+    },
+    {
+      "id": "q07d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "what zone should dates be saved in?",
+      "gold": [
+        "m07"
+      ]
+    },
+    {
+      "id": "q07t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "where do we convert clock times for depot staff viewing them?",
+      "gold": [
+        "m07"
+      ]
+    },
+    {
+      "id": "q08d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how are row identifiers created?",
+      "gold": [
+        "m08"
+      ]
+    },
+    {
+      "id": "q08t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "do we rely on auto-increment counters for record identity?",
+      "gold": [
+        "m08"
+      ]
+    },
+    {
+      "id": "q09d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "printing shipping stickers shows empty pages in Apple's browser",
+      "gold": [
+        "m09"
+      ]
+    },
+    {
+      "id": "q09t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "why was the courier label document coming out white on Mac?",
+      "gold": [
+        "m09"
+      ]
+    },
+    {
+      "id": "q10d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "users accidentally scheduled the same collection twice",
+      "gold": [
+        "m10"
+      ]
+    },
+    {
+      "id": "q10t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how do we prevent repeated submissions creating double reservations for driver collection?",
+      "gold": [
+        "m10"
+      ]
+    },
+    {
+      "id": "q11d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "pods ran out of RAM because throttling state kept growing",
+      "gold": [
+        "m11"
+      ]
+    },
+    {
+      "id": "q11t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "what fixed the unbounded growth in request limiting per client address?",
+      "gold": [
+        "m11"
+      ]
+    },
+    {
+      "id": "q12d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "address lookups made database transactions hang",
+      "gold": [
+        "m12"
+      ]
+    },
+    {
+      "id": "q12t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "why must the external location service be called before opening a transaction?",
+      "gold": [
+        "m12"
+      ]
+    },
+    {
+      "id": "q13d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "a billing test breaks around 00:00",
+      "gold": [
+        "m13"
+      ]
+    },
+    {
+      "id": "q13t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how do we make tests that depend on the current date deterministic?",
+      "gold": [
+        "m13"
+      ]
+    },
+    {
+      "id": "q14d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "payment provider callback verification fails after body parsing",
+      "gold": [
+        "m14"
+      ]
+    },
+    {
+      "id": "q14t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "why must signatures be checked on unmodified request bytes?",
+      "gold": [
+        "m14"
+      ]
+    },
+    {
+      "id": "q15d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "steps to replace a shipping provider credential",
+      "gold": [
+        "m15"
+      ]
+    },
+    {
+      "id": "q15t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "where do new courier secrets get stored and when is the previous one disabled?",
+      "gold": [
+        "m15"
+      ]
+    },
+    {
+      "id": "q16d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do we apply schema changes to production safely?",
+      "gold": [
+        "m16"
+      ]
+    },
+    {
+      "id": "q16t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "can I remove a column in the same deploy that stops reading it?",
+      "gold": [
+        "m16"
+      ]
+    },
+    {
+      "id": "q17d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do we ship a new version of the courier phone app?",
+      "gold": [
+        "m17"
+      ]
+    },
+    {
+      "id": "q17t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how is the iOS beta for drivers distributed and rolled out?",
+      "gold": [
+        "m17"
+      ]
+    },
+    {
+      "id": "q18d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do I simulate the shipping partner being down locally?",
+      "gold": [
+        "m18"
+      ]
+    },
+    {
+      "id": "q18t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "replaying captured provider responses offline",
+      "gold": [
+        "m18"
+      ]
+    },
+    {
+      "id": "q19d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how should failures be propagated up the stack?",
+      "gold": [
+        "m19"
+      ]
+    },
+    {
+      "id": "q19t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "where are domain errors translated into response codes?",
+      "gold": [
+        "m19"
+      ]
+    },
+    {
+      "id": "q20d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "where should slow tasks run instead of the request handler?",
+      "gold": [
+        "m20"
+      ]
+    },
+    {
+      "id": "q20t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "maximum time an endpoint may take before work must be deferred",
+      "gold": [
+        "m20"
+      ]
+    },
+    {
+      "id": "q21d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "can I add a YAML settings file to the container?",
+      "gold": [
+        "m21"
+      ]
+    },
+    {
+      "id": "q21t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how is application configuration supplied at boot?",
+      "gold": [
+        "m21"
+      ]
+    },
+    {
+      "id": "q22d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how do we test code that talks to the database?",
+      "gold": [
+        "m22"
+      ]
+    },
+    {
+      "id": "q22t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "do integration suites use a real database engine?",
+      "gold": [
+        "m22"
+      ]
+    },
+    {
+      "id": "q23d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how many DB connections can each replica open?",
+      "gold": [
+        "m23"
+      ]
+    },
+    {
+      "id": "q23t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "why is the per-instance database client limit set where it is?",
+      "gold": [
+        "m23"
+      ]
+    },
+    {
+      "id": "q24d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "which sites may call our API from a browser?",
+      "gold": [
+        "m24"
+      ]
+    },
+    {
+      "id": "q24t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "cross-site request allowlist",
+      "gold": [
+        "m24"
+      ]
+    },
+    {
+      "id": "q25d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "how big should a pull request be for this maintainer?",
+      "gold": [
+        "m25"
+      ]
+    },
+    {
+      "id": "q25t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "what does the owner expect when I change the interface visually?",
+      "gold": [
+        "m25"
+      ]
+    },
+    {
+      "id": "q26d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "what do we call one carrier's portion of a delivery?",
+      "gold": [
+        "m26"
+      ]
+    },
+    {
+      "id": "q26t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "what happens at a hub in a delivery split across several couriers?",
+      "gold": [
+        "m26"
+      ]
+    },
+    {
+      "id": "q27d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "the courier test environment says OK but the payload contains a failure",
+      "gold": [
+        "m27"
+      ]
+    },
+    {
+      "id": "q27t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "invalid zip codes in the parcel provider's staging API",
+      "gold": [
+        "m27"
+      ]
+    },
+    {
+      "id": "q28d",
+      "split": "dev",
+      "track": "paraphrase",
+      "query": "what happened when taxes couldn't be calculated during purchase?",
+      "gold": [
+        "m28"
+      ]
+    },
+    {
+      "id": "q28t",
+      "split": "test",
+      "track": "paraphrase",
+      "query": "how do we behave if the sales tax service throttles us?",
+      "gold": [
+        "m28"
+      ]
+    },
+    {
+      "id": "s1d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "where are browser login sessions kept?",
+      "gold": [
+        "s1_new"
+      ],
+      "stale": [
+        "s1_old"
+      ]
+    },
+    {
+      "id": "s1t",
+      "split": "test",
+      "track": "supersession",
+      "query": "do we still need the key-value cache for user sessions?",
+      "gold": [
+        "s1_new"
+      ],
+      "stale": [
+        "s1_old"
+      ]
+    },
+    {
+      "id": "s2d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "what powers catalog search?",
+      "gold": [
+        "s2_new"
+      ],
+      "stale": [
+        "s2_old"
+      ]
+    },
+    {
+      "id": "s2t",
+      "split": "test",
+      "track": "supersession",
+      "query": "is the dedicated search cluster still running?",
+      "gold": [
+        "s2_new"
+      ],
+      "stale": [
+        "s2_old"
+      ]
+    },
+    {
+      "id": "s3d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "how long are service logs kept?",
+      "gold": [
+        "s3_new"
+      ],
+      "stale": [
+        "s3_old"
+      ]
+    },
+    {
+      "id": "s3t",
+      "split": "test",
+      "track": "supersession",
+      "query": "log storage duration in our aggregation stack",
+      "gold": [
+        "s3_new"
+      ],
+      "stale": [
+        "s3_old"
+      ]
+    },
+    {
+      "id": "s4d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "what library manages client-side state in the web app?",
+      "gold": [
+        "s4_new"
+      ],
+      "stale": [
+        "s4_old"
+      ]
+    },
+    {
+      "id": "s4t",
+      "split": "test",
+      "track": "supersession",
+      "query": "how is fetched data cached in the React frontend?",
+      "gold": [
+        "s4_new"
+      ],
+      "stale": [
+        "s4_old"
+      ]
+    },
+    {
+      "id": "s5d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "how should outbound calls to shipping providers be retried?",
+      "gold": [
+        "s5_new"
+      ],
+      "stale": [
+        "s5_old"
+      ]
+    },
+    {
+      "id": "s5t",
+      "split": "test",
+      "track": "supersession",
+      "query": "backoff strategy for courier API failures",
+      "gold": [
+        "s5_new"
+      ],
+      "stale": [
+        "s5_old"
+      ]
+    },
+    {
+      "id": "s6d",
+      "split": "dev",
+      "track": "supersession",
+      "query": "how are services deployed?",
+      "gold": [
+        "s6_new"
+      ],
+      "stale": [
+        "s6_old"
+      ]
+    },
+    {
+      "id": "s6t",
+      "split": "test",
+      "track": "supersession",
+      "query": "what infrastructure-as-code tool provisions our compute?",
+      "gold": [
+        "s6_new"
+      ],
+      "stale": [
+        "s6_old"
+      ]
+    },
+    {
+      "id": "t1d",
+      "split": "dev",
+      "track": "buried",
+      "query": "what made the manifest download slow?",
+      "gold": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t1t",
+      "split": "test",
+      "track": "buried",
+      "query": "which index was added to speed up exporting manifest lines?",
+      "gold": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t2d",
+      "split": "dev",
+      "track": "buried",
+      "query": "when does the on-call rotation hand over?",
+      "gold": [
+        "t2"
+      ]
+    },
+    {
+      "id": "t2t",
+      "split": "test",
+      "track": "buried",
+      "query": "who gets escalated to if a page goes unanswered?",
+      "gold": [
+        "t2"
+      ]
+    },
+    {
+      "id": "t3d",
+      "split": "dev",
+      "track": "buried",
+      "query": "how often is the fuel surcharge updated?",
+      "gold": [
+        "t3"
+      ]
+    },
+    {
+      "id": "t3t",
+      "split": "test",
+      "track": "buried",
+      "query": "which public index drives diesel-based pricing?",
+      "gold": [
+        "t3"
+      ]
+    },
+    {
+      "id": "a1d",
+      "split": "dev",
+      "track": "abstention",
+      "query": "configure kubernetes horizontal pod autoscaling for GPU nodes",
+      "gold": []
+    },
+    {
+      "id": "a2d",
+      "split": "dev",
+      "track": "abstention",
+      "query": "set up a GraphQL federation gateway",
+      "gold": []
+    },
+    {
+      "id": "a1t",
+      "split": "test",
+      "track": "abstention",
+      "query": "train a recommendation model on purchase history",
+      "gold": []
+    },
+    {
+      "id": "a2t",
+      "split": "test",
+      "track": "abstention",
+      "query": "migrate the Android app to Jetpack Compose",
+      "gold": []
+    },
+    {
+      "id": "a3t",
+      "split": "test",
+      "track": "abstention",
+      "query": "tune JVM garbage collector pauses",
+      "gold": []
+    },
+    {
+      "id": "a4t",
+      "split": "test",
+      "track": "abstention",
+      "query": "design a loyalty rewards program",
+      "gold": []
+    }
+  ]
+}
