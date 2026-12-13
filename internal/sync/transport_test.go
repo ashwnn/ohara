@@ -75,6 +75,36 @@ func TestFileTransportReadManifestNotDir(t *testing.T) {
 	}
 }
 
+func TestFileTransportReadManifestMissingAncestor(t *testing.T) {
+	parent := t.TempDir()
+	file := filepath.Join(parent, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		dir     string
+		wantErr bool
+	}{
+		{"nested under file", filepath.Join(file, "child", "nested"), true},
+		{"missing directories", filepath.Join(parent, "missing", "nested"), false},
+		{"normalized traversal", file + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "missing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest, err := NewFileTransport(tc.dir).ReadManifest()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error for a file ancestor")
+				}
+				return
+			}
+			if err != nil || manifest == nil || manifest.Version != 1 {
+				t.Fatalf("missing directory: manifest=%+v, err=%v", manifest, err)
+			}
+		})
+	}
+}
+
 func TestFileTransportChunkRoundtrip(t *testing.T) {
 	dir := t.TempDir()
 	ft := NewFileTransport(dir)

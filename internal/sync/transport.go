@@ -55,6 +55,9 @@ func (ft *FileTransport) ReadManifest() (*Manifest, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if err := validateManifestParent(filepath.Dir(path)); err != nil {
+				return nil, fmt.Errorf("read manifest: %w", err)
+			}
 			return &Manifest{Version: 1}, nil
 		}
 		return nil, fmt.Errorf("read manifest: %w", err)
@@ -65,6 +68,26 @@ func (ft *FileTransport) ReadManifest() (*Manifest, error) {
 		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
 	return &m, nil
+}
+
+func validateManifestParent(dir string) error {
+	for {
+		info, err := os.Stat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%q is not a directory", dir)
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
 }
 
 // WriteManifest writes the manifest to manifest.json in the sync directory.
