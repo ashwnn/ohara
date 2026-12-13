@@ -267,13 +267,13 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		ollamaURL = "http://127.0.0.1:11434"
 	}
 
-	ftsStore, ftsIDs, err := seededStore(fixture, nil)
+	ftsStore, ftsIDs, err := seededStore(fixture, false, nil)
 	if err != nil {
 		return Report{}, err
 	}
 	defer ftsStore.Close()
 
-	hybridStore, hybridIDs, err := seededStore(fixture, func(cfg store.Config) store.Config {
+	hybridStore, hybridIDs, err := seededStore(fixture, false, func(cfg store.Config) store.Config {
 		cfg.RetrievalMode = "hybrid"
 		cfg.EmbeddingBackend = "ollama"
 		cfg.OllamaURL = "http://127.0.0.1:1"
@@ -293,7 +293,8 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		if embeddingBackend == "" {
 			embeddingBackend = "ollama"
 		}
-		activeStore, activeIDs, err = seededStore(fixture, func(cfg store.Config) store.Config {
+		embeddingsAvailable = detectEmbeddingAvailability(embeddingBackend, ollamaURL)
+		activeStore, activeIDs, err = seededStore(fixture, embeddingsAvailable, func(cfg store.Config) store.Config {
 			cfg.RetrievalMode = "hybrid"
 			if embeddingBackend != "" {
 				cfg.EmbeddingBackend = embeddingBackend
@@ -308,7 +309,6 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		}
 		defer activeStore.Close()
 		hybridEnabled = true
-		embeddingsAvailable = detectEmbeddingAvailability(embeddingBackend, ollamaURL)
 		switch {
 		case strings.EqualFold(embeddingBackend, "deterministic-test"):
 			embeddingMode = "deterministic-test"
@@ -489,10 +489,15 @@ func RunSweep(baseOpts RunOptions, modes []SweepMode) []SweepResult {
 	return results
 }
 
-func seededStore(fixture Fixture, mutator func(store.Config) store.Config) (*store.Store, map[string]int64, error) {
+func seededStore(fixture Fixture, indexEmbeddings bool, mutator func(store.Config) store.Config) (*store.Store, map[string]int64, error) {
 	cfg := store.FallbackConfig(filepath.Join(os.TempDir(), fmt.Sprintf("ohara-bench-%d", time.Now().UnixNano())))
+	cfg.NoJobWorker = true
+	cfg.RetrievalMode = "fts5"
 	if mutator != nil {
 		cfg = mutator(cfg)
+	}
+	if cfg.EmbeddingBackend == "deterministic-test" {
+		cfg.EmbeddingDim = 128
 	}
 	s, err := store.New(cfg)
 	if err != nil {
@@ -573,6 +578,17 @@ func seededStore(fixture Fixture, mutator func(store.Config) store.Config) (*sto
 				_ = s.Close()
 				return nil, nil, err
 			}
+		}
+	}
+	if indexEmbeddings {
+		ids := make([]int64, 0, len(fixture.Memories))
+		for _, memory := range fixture.Memories {
+			ids = append(ids, keyToID[memory.Key])
+		}
+		count, err := s.IndexEmbeddings(ids)
+		if err != nil || count != len(ids) {
+			_ = s.Close()
+			return nil, nil, fmt.Errorf("indexed %d of %d fixture memories: %v", count, len(ids), err)
 		}
 	}
 	return s, keyToID, nil

@@ -51,7 +51,7 @@ func (f codingFixture) search(t *testing.T, query string, limit int) []store.Mem
 }
 
 func seedCoding(t *testing.T, mode string) codingFixture {
-	cfg := store.Config{DataDir: t.TempDir(), RetrievalMode: mode, EmbeddingBackend: "deterministic-test", EmbeddingDim: 128}
+	cfg := store.Config{NoJobWorker: true, DataDir: t.TempDir(), RetrievalMode: mode, EmbeddingBackend: "deterministic-test", EmbeddingDim: 128}
 	db, err := store.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -336,5 +336,25 @@ func TestCodingMetrics(t *testing.T) {
 	}
 	if got := measureCoding(gold, nil, &store.PackResult{}); got != (codingMetrics{}) {
 		t.Fatalf("empty = %v", got)
+	}
+}
+
+func TestRetrievalHybridReadyAtSeed(t *testing.T) {
+	fixture := Fixture{Memories: []MemoryFixture{
+		{Key: "boundary", Project: "ledger", Kind: store.MemoryKindDecision, Title: "Storage boundary", Body: "Keep SQL in the repository."},
+	}}
+	db, ids, err := seededStore(fixture, true, func(cfg store.Config) store.Config {
+		cfg.DataDir = t.TempDir()
+		cfg.RetrievalMode = "hybrid"
+		cfg.EmbeddingBackend = "deterministic-test"
+		return cfg
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM obs_embeddings WHERE obs_id=?", ids["boundary"]).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("expected indexed fixture before queries, got %d, err=%v", count, err)
 	}
 }

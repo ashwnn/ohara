@@ -19,6 +19,8 @@ func seedRand() *rand.Rand {
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	cfg := store.FallbackConfig(t.TempDir())
+	cfg.NoJobWorker = true
+	cfg.RetrievalMode = "fts5"
 	s, err := store.New(cfg)
 	if err != nil {
 		t.Fatalf("new store: %v", err)
@@ -30,6 +32,8 @@ func newTestStore(t *testing.T) *store.Store {
 // newBenchStore creates a temporary store for benchmarking (uses t.TempDir via testing.B interface).
 func newBenchStore(b testing.TB) *store.Store {
 	cfg := store.FallbackConfig(b.TempDir())
+	cfg.NoJobWorker = true
+	cfg.RetrievalMode = "fts5"
 	s, err := store.New(cfg)
 	if err != nil {
 		b.Fatalf("new store: %v", err)
