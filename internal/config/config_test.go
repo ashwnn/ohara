@@ -510,3 +510,40 @@ func TestLegacyMCPHTTPEnablesRemote(t *testing.T) {
 		t.Fatal("legacy OHARA_MCP_HTTP should imply MCPRemoteEnable")
 	}
 }
+
+func TestLoadEmbeddingURLAndQueryPrefix(t *testing.T) {
+	t.Setenv("OHARA_EMBEDDING_URL", "")
+	t.Setenv("OHARA_EMBEDDING_QUERY_PREFIX", "")
+	if d := Default(); d.EmbeddingURL != "http://localhost:8080/v1" || d.EmbeddingQueryPrefix != "" {
+		t.Fatalf("defaults: url=%q prefix=%q", d.EmbeddingURL, d.EmbeddingQueryPrefix)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{
+		"embedding_backend": "openai",
+		"embedding_url": "http://127.0.0.1:9000/v1",
+		"embedding_query_prefix": "Query: "
+	}`), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.EmbeddingBackend != "openai" || cfg.EmbeddingURL != "http://127.0.0.1:9000/v1" || cfg.EmbeddingQueryPrefix != "Query: " {
+		t.Fatalf("file values not applied: %+v", cfg)
+	}
+
+	t.Setenv("OHARA_EMBEDDING_URL", "http://127.0.0.1:8092/v1")
+	t.Setenv("OHARA_EMBEDDING_QUERY_PREFIX", `Instruct: find notes\nQuery: `)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.EmbeddingURL != "http://127.0.0.1:8092/v1" {
+		t.Fatalf("env EmbeddingURL = %q", cfg.EmbeddingURL)
+	}
+	if cfg.EmbeddingQueryPrefix != "Instruct: find notes\nQuery: " {
+		t.Fatalf("env EmbeddingQueryPrefix = %q (\n should be expanded)", cfg.EmbeddingQueryPrefix)
+	}
+}

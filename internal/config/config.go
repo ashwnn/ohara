@@ -60,6 +60,12 @@ type RuntimeConfig struct {
 	EmbeddingModel string
 	// EmbeddingDim is the embedding vector dimension (default: 768).
 	EmbeddingDim int
+	// EmbeddingURL is the OpenAI-compatible embeddings API base used by the
+	// "openai" backend, e.g. llama.cpp llama-server (default: "http://localhost:8080/v1").
+	EmbeddingURL string
+	// EmbeddingQueryPrefix is prepended to search queries (not documents) before
+	// embedding, for instruction-tuned embedders (default: empty).
+	EmbeddingQueryPrefix string
 	// HybridAlpha weights FTS vs embedding scores (0.0-1.0, default: 0.6).
 	HybridAlpha float64
 	// OllamaURL is the Ollama API endpoint (default: "http://localhost:11434").
@@ -140,6 +146,8 @@ type fileConfig struct {
 	EmbeddingBackend    string   `json:"embedding_backend"`
 	EmbeddingModel      string   `json:"embedding_model"`
 	EmbeddingDim        int      `json:"embedding_dim"`
+	EmbeddingURL        string   `json:"embedding_url"`
+	EmbeddingQueryPrefix string  `json:"embedding_query_prefix"`
 	HybridAlpha         *float64 `json:"hybrid_alpha"`
 	OllamaURL           string   `json:"ollama_url"`
 	AuthEnabled         *bool    `json:"auth_enabled"`
@@ -193,6 +201,7 @@ func Default() RuntimeConfig {
 		EmbeddingBackend:    "ollama",
 		EmbeddingModel:      "nomic-embed-text",
 		EmbeddingDim:        768,
+		EmbeddingURL:        "http://localhost:8080/v1",
 		HybridAlpha:         0.6,
 		OllamaURL:           "http://localhost:11434",
 		AuthEnabled:         false,
@@ -293,6 +302,12 @@ func Load(path string) (RuntimeConfig, error) {
 		}
 		if fc.EmbeddingDim > 0 {
 			cfg.EmbeddingDim = fc.EmbeddingDim
+		}
+		if fc.EmbeddingURL != "" {
+			cfg.EmbeddingURL = fc.EmbeddingURL
+		}
+		if fc.EmbeddingQueryPrefix != "" {
+			cfg.EmbeddingQueryPrefix = fc.EmbeddingQueryPrefix
 		}
 		if fc.HybridAlpha != nil && *fc.HybridAlpha >= 0.0 && *fc.HybridAlpha <= 1.0 {
 			cfg.HybridAlpha = *fc.HybridAlpha
@@ -409,6 +424,13 @@ func applyEnvOverrides(cfg *RuntimeConfig) {
 		if dim, err := strconv.Atoi(v); err == nil && dim > 0 {
 			cfg.EmbeddingDim = dim
 		}
+	}
+	if v := os.Getenv("OHARA_EMBEDDING_URL"); v != "" {
+		cfg.EmbeddingURL = v
+	}
+	if v := os.Getenv("OHARA_EMBEDDING_QUERY_PREFIX"); v != "" {
+		// Expand \n and \t escapes: literal newlines are awkward in env vars.
+		cfg.EmbeddingQueryPrefix = strings.NewReplacer(`\n`, "\n", `\t`, "\t").Replace(v)
 	}
 	if v := os.Getenv("OHARA_HYBRID_ALPHA"); v != "" {
 		if alpha, err := strconv.ParseFloat(v, 64); err == nil && alpha >= 0 && alpha <= 1 {
