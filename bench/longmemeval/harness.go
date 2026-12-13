@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/internal/store"
 )
 
@@ -1057,6 +1058,7 @@ func seedStore(fixture Fixture, mode string, workers int) (*store.Store, map[str
 		cfg.RetrievalMode = "hybrid"
 		cfg.EmbeddingBackend = "deterministic-test"
 		cfg.EmbeddingDim = 128
+		embedenv.Apply(&cfg)
 	}
 	s, err := store.New(cfg)
 	if err != nil {
