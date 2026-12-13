@@ -18,43 +18,34 @@ by Gentleman-Programming. [MIT licensed](LICENSE).
 
 ## How it fits together
 
-```
- Claude Code   OpenCode      Cursor     Gemini CLI any MCP client
-      │            │            │            │            │
-      │ MCP stdio  │ HTTP+plugin│ MCP stdio  │ MCP stdio  │ MCP stdio
-      └────────────┴────────────┬────────────┴────────────┘
-                                ▼
-                      ┌──────────────────┐   single static Go binary,
-                      │   ohara binary   │   no CGO
-                      │                  │
-                      │ save · search    │   retrieval: SQLite FTS5
-                      │ prime · pack     │   (+ optional local embeddings)
-                      │ dream · serve    │
-                      └──────────────────┘
-                                ▼
-                      ┌──────────────────┐   memories, relation graph,
-                      │   SQLite file    │   FTS5 index, embeddings, jobs
-                      │    (.ohara/)     │
-                      └──────────────────┘
+```mermaid
+flowchart TD
+    CC["Claude Code"] -->|"MCP stdio"| B
+    OC["OpenCode"] -->|"HTTP + plugin"| B
+    CU["Cursor"] -->|"MCP stdio"| B
+    GC["Gemini CLI"] -->|"MCP stdio"| B
+    ANY["any MCP client"] -->|"MCP stdio"| B
+    B["ohara — single static Go binary, no CGO<br/>save · search · prime · pack · dream · serve<br/>retrieval: SQLite FTS5 + optional local embeddings"]
+    B --> DB[("SQLite file (.ohara/)<br/>memories · relation graph · FTS5 index<br/>embeddings · jobs")]
 ```
 
 The hot path never calls a model. Enrichment is a separate, explicit,
 offline step:
 
+```mermaid
+flowchart LR
+    subgraph HOT["hot path — every agent request"]
+        SQL["mem_search · mem_pack · mem_prime<br/>pure SQL — no network, no LLM"]
+    end
+    subgraph OFF["offline — ohara dream only"]
+        DRM["local LLM — llama.cpp · Ollama · any OpenAI-compatible server<br/>writes cue questions, derived facts, supersession proposals"]
+    end
+    SQL -->|"reads"| STORE[("one SQLite store")]
+    DRM -->|"reads + writes"| STORE
 ```
-hot path — every agent request       offline — `ohara dream` only
-
-┌────────────────────────────────┐   ┌────────────────────────────────┐
-│  mem_search / mem_pack / prime │   │  local LLM — llama.cpp, Ollama,│
-│                                │   │  any OpenAI-compatible server  │
-│  pure SQL — no network,        │   │                                │
-│  no LLM, milliseconds          │   │  writes cue questions, derived │
-│                                │   │  facts, supersession proposals │
-└────────────────────────────────┘   └────────────────────────────────┘
 
 Both lanes read and write the same SQLite store. Dreaming never runs
 during a session; retrieval never calls a model.
-```
 
 ## Install
 
