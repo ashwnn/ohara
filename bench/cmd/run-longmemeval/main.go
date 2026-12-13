@@ -9,9 +9,17 @@
 //	go run ./bench/cmd/run-longmemeval/ -k 5 -dataset bench/longmemeval/data/longmemeval_s_cleaned.json
 //	go run ./bench/cmd/run-longmemeval/ -questions-limit 50      (debug: first 50 questions only)
 //	go run ./bench/cmd/run-longmemeval/ -k 5 -json 2>&1          (stderr has live progress)
+//
+// Per-question protocol (official LongMemEval: one isolated haystack per question;
+// default whenever -dataset is set):
+//
+//	go run ./bench/cmd/run-longmemeval/ -dataset bench/longmemeval/data/longmemeval_s_cleaned.json -json
+//	go run ./bench/cmd/run-longmemeval/ -dataset ... -sample 60 -seed 7 -workers 8
+//	go run ./bench/cmd/run-longmemeval/ -dataset ... -protocol global   (legacy pooled haystack)
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -38,7 +46,36 @@ func main() {
 	workers := flag.Int("workers", 0, "number of concurrent query workers (default: GOMAXPROCS)")
 	questionsLimit := flag.Int("questions-limit", 0, "evaluate only first N questions (0 = all, for debug/diagnostic runs)")
 	sweep := flag.Bool("sweep", false, "run across all supported modes and compare")
+	protocol := flag.String("protocol", "", "dataset protocol: per-question (default when -dataset is set) or global (legacy pooled haystack)")
+	sample := flag.Int("sample", 0, "per-question: stratified sample of N questions by question_type (0 = all)")
+	seed := flag.Int64("seed", longmemeval.DefaultSampleSeed, "per-question: sampling seed")
 	flag.Parse()
+
+	resolvedProtocol, err := resolveProtocol(*protocol, strings.TrimSpace(*datasetPath))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(2)
+	}
+	if resolvedProtocol == longmemeval.ProtocolPerQuestion {
+		if *sweep || *useJudge || *useOllamaJudge {
+			fmt.Fprintln(os.Stderr, "-sweep, -judge and -ollama-judge are not supported with -protocol per-question (retrieval-only)")
+			os.Exit(2)
+		}
+		os.Exit(runPerQuestion(longmemeval.RunOptions{
+			DatasetPath:    strings.TrimSpace(*datasetPath),
+			K:              *k,
+			Mode:           strings.TrimSpace(*mode),
+			QuestionsLimit: *questionsLimit,
+			Workers:        *workers,
+			Protocol:       resolvedProtocol,
+			Sample:         *sample,
+			Seed:           *seed,
+		}, *jsonOut))
+	}
+	if *sample > 0 {
+		fmt.Fprintln(os.Stderr, "-sample requires -protocol per-question")
+		os.Exit(2)
+	}
 
 	if *sweep {
 		baseOpts := longmemeval.RunOptions{
@@ -187,6 +224,83 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
+}
+
+// resolveProtocol picks the dataset protocol. Per-question is the default when a
+// dataset is supplied; the curated fixture (no -dataset) always uses the
+// original global harness.
+func resolveProtocol(flagValue, datasetPath string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(flagValue)) {
+	case "":
+		if datasetPath != "" {
+			return longmemeval.ProtocolPerQuestion, nil
+		}
+		return longmemeval.ProtocolGlobal, nil
+	case longmemeval.ProtocolGlobal:
+		return longmemeval.ProtocolGlobal, nil
+	case longmemeval.ProtocolPerQuestion:
+		if datasetPath == "" {
+			return "", fmt.Errorf("-protocol per-question requires -dataset")
+		}
+		return longmemeval.ProtocolPerQuestion, nil
+	default:
+		return "", fmt.Errorf("unknown -protocol %q (want per-question or global)", flagValue)
+	}
+}
+
+func runPerQuestion(opts longmemeval.RunOptions, jsonOut bool) int {
+	report, err := longmemeval.RunPerQuestion(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "benchmark error: %v\n", err)
+		if report.SelectedQuestions == 0 {
+			return 1
+		}
+	}
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if encodeErr := enc.Encode(report); encodeErr != nil {
+			fmt.Fprintf(os.Stderr, "json encode error: %v\n", encodeErr)
+			return 1
+		}
+	} else {
+		printPerQuestion(report)
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func printPerQuestion(r longmemeval.PerQuestionReport) {
+	fmt.Println("Ohara LongMemEval benchmark (per-question protocol)")
+	fmt.Println()
+	fmt.Printf("Dataset: %s\n", r.DatasetPath)
+	fmt.Printf("Mode: %s (embedder: %s)\n", r.RetrievalMode, r.Embedder)
+	fmt.Printf("Questions: %d selected of %d (sample=%d seed=%d limit=%d)\n",
+		r.SelectedQuestions, r.DatasetQuestions, r.Sample, r.Seed, r.QuestionsLimit)
+	fmt.Printf("Scored: %d  Abstention (excluded): %d  Errored: %d\n",
+		r.ScoredQuestions, r.AbstentionQuestions, r.ErroredQuestions)
+	fmt.Printf("Workers: %d  Runtime: %.0fms\n", r.Workers, r.RuntimeMs)
+	fmt.Println()
+	header := fmt.Sprintf("%-26s %5s %5s %6s %6s %6s %6s %6s %6s %6s %7s",
+		"Type", "N", "Abs", "R@1", "R@3", "R@5", "R@10", "RA@5", "RA@10", "MRR", "nDCG10")
+	fmt.Println(header)
+	fmt.Println(strings.Repeat("-", len(header)))
+	row := func(name string, m longmemeval.SessionMetrics) {
+		fmt.Printf("%-26s %5d %5d %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f %7.3f\n",
+			name, m.Questions, m.Abstention, m.RecallAt1, m.RecallAt3, m.RecallAt5, m.RecallAt10,
+			m.RecallAllAt5, m.RecallAllAt10, m.MRR, m.NDCGAt10)
+	}
+	for _, t := range longmemeval.SortedSessionMetricKeys(r.ByQuestionType) {
+		row(t, r.ByQuestionType[t])
+	}
+	row("overall", r.Overall)
+	fmt.Println()
+	fmt.Printf("Per-question timing (ms): seed p50=%.1f p95=%.1f total=%.0f | hook p50=%.1f total=%.0f | query p50=%.1f p95=%.1f\n",
+		r.Timing.Seed.P50Ms, r.Timing.Seed.P95Ms, r.Timing.SeedTotalMs,
+		r.Timing.Hook.P50Ms, r.Timing.HookTotalMs,
+		r.Timing.Query.P50Ms, r.Timing.Query.P95Ms)
 }
 
 func judgeLabel(report longmemeval.Report, useOllama bool, ollamaModel string) string {
