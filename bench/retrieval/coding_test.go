@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/internal/store"
 	"github.com/ashwnn/ohara/internal/token"
 )
@@ -52,6 +53,9 @@ func (f codingFixture) search(t *testing.T, query string, limit int) []store.Mem
 
 func seedCoding(t *testing.T, mode string) codingFixture {
 	cfg := store.Config{NoJobWorker: true, DataDir: t.TempDir(), RetrievalMode: mode, EmbeddingBackend: "deterministic-test", EmbeddingDim: 128}
+	if mode == "hybrid" && embedenv.Apply(&cfg) {
+		t.Logf("embedding override backend=%s model=%s", cfg.EmbeddingBackend, cfg.EmbeddingModel)
+	}
 	db, err := store.New(cfg)
 	if err != nil {
 		t.Fatal(err)

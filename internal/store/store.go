@@ -592,6 +592,14 @@ type Config struct {
 	EmbeddingBackend  string
 	EmbeddingModel    string
 	EmbeddingDim      int
+	// EmbeddingURL is the base URL of an OpenAI-compatible embeddings API
+	// (used by the "openai" backend, e.g. llama.cpp llama-server). The store
+	// POSTs to EmbeddingURL + "/embeddings".
+	EmbeddingURL string
+	// EmbeddingQueryPrefix is prepended to search queries (never to indexed
+	// documents) before embedding, for instruction-tuned embedders such as
+	// Qwen3-Embedding. Empty (default) disables it.
+	EmbeddingQueryPrefix string
 	HybridAlpha       float64
 	OllamaURL         string
 	RerankerBackend   string         // "none", "tfidf" (default), "ollama"
@@ -648,6 +656,17 @@ type ScoringWeights struct {
 	HybridUtilityMultiplier float64 `json:"hybrid_utility_multiplier"` // default: 0.004
 }
 
+// DefaultEmbeddingURL is the default OpenAI-compatible embeddings endpoint
+// base (llama.cpp llama-server's default port).
+const DefaultEmbeddingURL = "http://localhost:8080/v1"
+
+// DecodeEmbeddingQueryPrefix expands the escape sequences \n and \t in an
+// embedding query prefix taken from an environment variable, where literal
+// newlines are awkward to express.
+func DecodeEmbeddingQueryPrefix(v string) string {
+	return strings.NewReplacer(`\n`, "\n", `\t`, "\t").Replace(v)
+}
+
 func DefaultConfig() (Config, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -664,6 +683,7 @@ func DefaultConfig() (Config, error) {
 		EmbeddingBackend:  "ollama",
 		EmbeddingModel:    "nomic-embed-text",
 		EmbeddingDim:      768,
+		EmbeddingURL:      DefaultEmbeddingURL,
 		HybridAlpha:       0.6,
 		OllamaURL:         "http://localhost:11434",
 		RerankerBackend:   "tfidf",
@@ -689,6 +709,12 @@ func DefaultConfig() (Config, error) {
 		if dim, convErr := strconv.Atoi(dimStr); convErr == nil && dim > 0 {
 			cfg.EmbeddingDim = dim
 		}
+	}
+	if embURL := strings.TrimSpace(os.Getenv("OHARA_EMBEDDING_URL")); embURL != "" {
+		cfg.EmbeddingURL = embURL
+	}
+	if prefix := os.Getenv("OHARA_EMBEDDING_QUERY_PREFIX"); prefix != "" {
+		cfg.EmbeddingQueryPrefix = DecodeEmbeddingQueryPrefix(prefix)
 	}
 	if alphaStr := strings.TrimSpace(os.Getenv("OHARA_HYBRID_ALPHA")); alphaStr != "" {
 		if alpha, convErr := strconv.ParseFloat(alphaStr, 64); convErr == nil && alpha >= 0 && alpha <= 1 {
@@ -808,6 +834,7 @@ func FallbackConfig(dataDir string) Config {
 		EmbeddingBackend:  "ollama",
 		EmbeddingModel:    "nomic-embed-text",
 		EmbeddingDim:      768,
+		EmbeddingURL:      DefaultEmbeddingURL,
 		HybridAlpha:       0.6,
 		OllamaURL:         "http://localhost:11434",
 		RerankerBackend:   "tfidf",

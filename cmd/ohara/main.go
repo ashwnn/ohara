@@ -541,6 +541,12 @@ func realCmdServe(cfg store.Config) {
 	if cfg2.EmbeddingDim > 0 {
 		cfg.EmbeddingDim = cfg2.EmbeddingDim
 	}
+	if cfg2.EmbeddingURL != "" {
+		cfg.EmbeddingURL = cfg2.EmbeddingURL
+	}
+	if cfg2.EmbeddingQueryPrefix != "" {
+		cfg.EmbeddingQueryPrefix = cfg2.EmbeddingQueryPrefix
+	}
 	if cfg2.HybridAlpha > 0 {
 		cfg.HybridAlpha = cfg2.HybridAlpha
 	}

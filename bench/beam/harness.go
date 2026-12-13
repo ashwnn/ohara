@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/bench/longmemeval"
 	"github.com/ashwnn/ohara/internal/store"
 )
@@ -520,6 +521,7 @@ func seedBeamStore(facts []DeriveFact, mode string, workers int, pprRerank bool)
 		cfg.RetrievalMode = "hybrid"
 		cfg.EmbeddingBackend = "deterministic-test"
 		cfg.EmbeddingDim = 128
+		embedenv.Apply(&cfg)
 	}
 	s, err := store.New(cfg)
 	if err != nil {

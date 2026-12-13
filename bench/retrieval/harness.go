@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/internal/store"
 )
 
@@ -104,6 +105,15 @@ func DefaultSweepModes() []SweepMode {
 		{Name: "hybrid-deterministic", Mode: "hybrid", Embedding: "deterministic-test"},
 		{Name: "hybrid-ollama-fallback", Mode: "hybrid", OllamaURL: "http://127.0.0.1:1", SkipEnv: false},
 	}
+}
+
+// sweepModesWithOverride appends a hybrid mode for the opt-in
+// OHARA_BENCH_EMBEDDING_BACKEND override, when one is configured.
+func sweepModesWithOverride(modes []SweepMode) []SweepMode {
+	if ov, ok := embedenv.FromEnv(); ok {
+		modes = append(modes, SweepMode{Name: "hybrid-" + ov.Backend, Mode: "hybrid", Embedding: ov.Backend})
+	}
+	return modes
 }
 
 // SweepResult holds a single mode's report in a sweep run.
@@ -292,10 +302,18 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 	embeddingsAvailable := false
 	embeddingMode := "fts-fallback"
 	if strings.EqualFold(mode, "hybrid") {
+		// Opt-in OHARA_BENCH_EMBEDDING_* override: applies only when the
+		// requested backend (opts.Embedding / OHARA_EMBEDDING_BACKEND) names it.
+		override, overrideOK := embedenv.FromEnv()
+		useOverride := overrideOK && strings.EqualFold(embeddingBackend, override.Backend)
 		if embeddingBackend == "" {
 			embeddingBackend = "ollama"
 		}
-		embeddingsAvailable = detectEmbeddingAvailability(embeddingBackend, ollamaURL)
+		if useOverride {
+			embeddingsAvailable = override.Probe() == nil
+		} else {
+			embeddingsAvailable = detectEmbeddingAvailability(embeddingBackend, ollamaURL)
+		}
 		activeStore, activeIDs, err = seededStore(fixture, embeddingsAvailable, func(cfg store.Config) store.Config {
 			cfg.RetrievalMode = "hybrid"
 			if embeddingBackend != "" {
@@ -304,6 +322,9 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 				cfg.EmbeddingBackend = "ollama"
 			}
 			cfg.OllamaURL = ollamaURL
+			if useOverride {
+				override.ApplyTo(&cfg)
+			}
 			return cfg
 		})
 		if err != nil {
@@ -316,6 +337,8 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 			embeddingMode = "deterministic-test"
 		case strings.EqualFold(embeddingBackend, "ollama") && embeddingsAvailable:
 			embeddingMode = "real-ollama"
+		case useOverride && embeddingsAvailable:
+			embeddingMode = "real-" + override.Backend
 		default:
 			embeddingMode = "fts-fallback"
 		}
@@ -470,7 +493,7 @@ func withDefaultThresholds(in ThresholdsFixture) ThresholdsFixture {
 // If a mode fails to initialize, its Error field is set but sweep continues.
 func RunSweep(baseOpts RunOptions, modes []SweepMode) []SweepResult {
 	if modes == nil {
-		modes = DefaultSweepModes()
+		modes = sweepModesWithOverride(DefaultSweepModes())
 	}
 	results := make([]SweepResult, 0, len(modes))
 	for _, sm := range modes {

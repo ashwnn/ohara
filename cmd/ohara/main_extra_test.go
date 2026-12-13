@@ -1562,3 +1562,40 @@ func TestServeThreadsRetrievalMaxResults(t *testing.T) {
 		t.Errorf("RetrievalMinScore: got %f, want 0.3", capturedCfg.RetrievalMinScore)
 	}
 }
+
+func TestServeThreadsEmbeddingURLAndQueryPrefix(t *testing.T) {
+	cfg := testConfig(t)
+	stubRuntimeHooks(t)
+	stubExitWithPanic(t)
+
+	loadRuntimeConfig = func(string) (config.RuntimeConfig, error) {
+		return config.RuntimeConfig{
+			HTTPAddr:             ":9999",
+			EmbeddingBackend:     "openai",
+			EmbeddingURL:         "http://127.0.0.1:8092/v1",
+			EmbeddingQueryPrefix: "Query: ",
+			MaintenanceEnabled:   false,
+		}, nil
+	}
+
+	var capturedCfg store.Config
+	storeNew = func(c store.Config) (*store.Store, error) {
+		capturedCfg = c
+		return store.New(c)
+	}
+
+	withArgs(t, "ohara", "serve")
+	_, _, recovered := captureOutputAndRecover(t, func() { cmdServe(cfg) })
+	if recovered != nil {
+		t.Fatalf("unexpected panic: %v", recovered)
+	}
+	if capturedCfg.EmbeddingBackend != "openai" {
+		t.Errorf("EmbeddingBackend: got %q, want openai", capturedCfg.EmbeddingBackend)
+	}
+	if capturedCfg.EmbeddingURL != "http://127.0.0.1:8092/v1" {
+		t.Errorf("EmbeddingURL: got %q", capturedCfg.EmbeddingURL)
+	}
+	if capturedCfg.EmbeddingQueryPrefix != "Query: " {
+		t.Errorf("EmbeddingQueryPrefix: got %q", capturedCfg.EmbeddingQueryPrefix)
+	}
+}
