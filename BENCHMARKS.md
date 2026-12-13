@@ -200,12 +200,180 @@ go test -overlay $overlay -count=1 -v ./bench/retrieval -run '^TestCoding'
 
 ## LongMemEval-S
 
-| Mode | Status |
-| --- | --- |
-| fts5 | No measurement this session |
-| hybrid | **Invalid**. The prior bulk seed skipped embedding indexing. No replacement run. |
+Protocol: the [per-question runner](bench/longmemeval/perquestion.go) isolates
+every question in its own temporary store containing only that question's
+haystack sessions, one memory per session. Search is scored against
+`answer_session_ids`: headline recall counts any answer session in the top k,
+and all-answer recall is reported alongside. `_abs` abstention questions run
+but are excluded from averages. The full dataset is 500 questions, 470 scored,
+38-62 sessions per question (mean 47.7). Measured on
+`longmemeval_s_cleaned.json` (277 MB, gitignored), k=5, depth 10. Code:
+`3164a9c`, Windows amd64, Go 1.27.4.
 
-The cleaned dataset was absent. The [local runner](bench/run-benchmark-build.sh)
-requires it. The [hybrid seeding regression test](bench/longmemeval/longmemeval_test.go)
-checks indexing on a fixture. It cannot validate the old row. No throughput,
-latency, agent success rate or cross-system comparison is claimed here.
+Full-500 results without dreaming, overall rows:
+
+| Mode | Recall@1 | Recall@3 | Recall@5 | Recall@10 | All@5 | MRR | nDCG@10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fts5 | 0.809 | 0.930 | 0.955 | 0.979 | 0.815 | 0.874 | 0.871 |
+| hybrid-deterministic | 0.745 | 0.906 | 0.955 | 0.974 | 0.783 | 0.831 | 0.832 |
+| hybrid-qwen | 0.855 | 0.943 | 0.947 | 0.955 | 0.836 | 0.898 | 0.888 |
+
+The weakest question type in every mode is `single-session-preference`
+(fts5 Recall@1 0.200, qwen 0.433). The strongest are `single-session-assistant`
+and `knowledge-update` (qwen Recall@1 0.964 and 0.944).
+
+The hybrid-qwen row used a local Qwen3-Embedding-0.6B server
+(`--pooling last`, 8192-token context shared across its slots) at workers=2.
+Ten of the 500 questions errored and score as zero: eight contain at least one
+session longer than the server's 8192-token context, which cannot be embedded
+at any concurrency, and two hit a residual concurrency error. Excluding all
+ten, qwen reaches Recall@1 0.874 and Recall@5 0.967 (n=460). A run at
+workers=8 is invalid and was discarded: concurrent long inputs collectively
+overflow the shared context. Deterministic-hash hybrid is a control; it is
+not evidence about semantic retrieval.
+
+Reproduce (PowerShell, from the repository root):
+
+```powershell
+go build -o "$env:TEMP/run-longmemeval.exe" ./bench/cmd/run-longmemeval
+& "$env:TEMP/run-longmemeval.exe" -dataset <path-to-longmemeval_s_cleaned.json> -mode fts5 -workers 8 -enforce=false -skip-latency -json
+```
+
+For hybrid-qwen, start an embedding server and repeat with `-mode hybrid` and
+the embedding environment variables from [bench/embedenv](bench/embedenv).
+Dreaming measurements on this dataset are in the next section.
+
+## Offline dreaming
+
+`ohara dream` is an explicit offline pass over existing memories using a
+local chat model. It writes search-only cue questions and keywords, extracts
+derived facts from long memories, and proposes supersessions. Retrieval,
+pack and prime never call the model. Everything in this section was measured
+with capture/replay: the model ran once per corpus, its full output was
+recorded in a snapshot keyed by stable benchmark keys, and every retrieval
+mode replays the same bytes. Retrieval comparisons are not confounded by
+model nondeterminism.
+
+Extraction for the snapshot below: Qwen3-4B-Instruct-2507-Q4_K_M on a local
+llama.cpp server (RTX 3070), prompt versions cues=2, facts=1, supersede=1.
+541 seconds for 253 memories (484 memory-operations, about 99k prompt and
+101k completion tokens), 253/253 cues written, 35 derived facts, 24
+supersession proposals, zero errors.
+
+### DreamBench held-out test results
+
+[DreamBench](bench/dreambench) is a small hand-written regression benchmark:
+fixture memories plus 200 deterministic noise memories, with paraphrase,
+supersession, buried-fact and abstention tracks. The test split below was
+not used for any tuning decision. Positive rows aggregate the 37 positive
+queries (28 paraphrase, 6 supersession, 3 buried); R@1/R@5/MRR are search
+metrics, PackR/PackP are pack recall/precision, CurF is current-first rate
+and StaleP the stale-in-pack rate on the supersession track.
+
+| Mode | R@1 | R@5 | MRR | PackR | PackP | CurF | StaleP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fts5 | 0.351 | 0.676 | 0.490 | 0.297 | 0.539 | 0.833 | 0.167 |
+| fts5 + dream | 0.514 | 0.838 | 0.646 | 0.595 | 0.308 | 0.667 | 0.500 |
+| fts5 + dream + apply | 0.541 | 0.838 | 0.660 | 0.595 | 0.326 | 0.833 | **0.000** |
+| hybrid-deterministic | 0.297 | 0.649 | 0.462 | 0.297 | 0.510 | 0.667 | 0.167 |
+| + dream | 0.378 | 0.757 | 0.545 | 0.595 | 0.306 | 0.667 | 0.500 |
+| + dream + apply | 0.405 | 0.757 | 0.559 | 0.595 | 0.323 | 0.833 | **0.000** |
+| hybrid-qwen | 0.649 | 0.865 | 0.724 | 0.297 | 0.481 | 1.000 | 0.167 |
+| + dream | 0.622 | 0.865 | 0.741 | 0.622 | 0.331 | 0.833 | 0.500 |
+| + dream + apply | 0.649 | 0.865 | 0.757 | 0.622 | 0.327 | 1.000 | **0.000** |
+
+What the results support:
+
+- **Dreaming roughly doubles pack recall** (0.297 to 0.595-0.622) in every
+  mode, because cue questions bridge the vocabulary gap between how memories
+  are written and how they are queried.
+- **Applying supersession matters.** Dreaming without it *amplifies* stale
+  memories (stale-in-pack 0.167 to 0.500): facts and cues derived from a
+  stale memory re-strengthen it. With `--apply-supersession`, measured stale
+  contamination is zero on every row and current-first recovers or improves.
+- For fts5, dream+apply substantially improves search itself
+  (R@1 0.351 to 0.541, MRR 0.490 to 0.660). For hybrid-qwen, search was
+  already strong; dreaming adds pack recall and MRR, not top-rank hits.
+- On the supersession track, qwen dream+apply reaches current-first 1.000
+  and stale-in-pack 0.000.
+
+What the results do not support, or cost:
+
+- **Pack precision halves** (for example fts5 0.539 to 0.326): packs are
+  fuller, so more noise enters. This is a recall/precision trade-off, not a
+  pure win.
+- **Buried-fact pack recall stays 0.000 in every row**, including the
+  baselines. Derived facts are searchable, but the pack selection does not
+  surface them for these queries.
+- **Abstention is unchanged** at 0.750: one of four negative queries still
+  returns a nonempty pack in every configuration, with or without dreaming.
+- Dreaming did not improve qwen Recall@1 (one query regressed without apply,
+  restored with it). Claims are limited to what the tables show.
+- **Extraction quality is unaudited at scale.** A manual review found the
+  35 derived facts atomic and faithful to their sources, and all six gold
+  supersession pairs were proposed at confidence 0.95. The other 18
+  proposals pair near-duplicate noise memories that share rotating fixture
+  templates; they did not affect gold recall, but they show the proposal
+  step over-fires on highly similar texts. Treat `--apply-supersession` as
+  a reviewed operation, not an automatic one.
+- DreamBench is small and hand-written, and its queries share vocabulary
+  with fixture memories. It is a regression check for the dreaming
+  mechanism, not evidence of general quality.
+
+Reproduce: the capture is the slow step (about 9 minutes on an RTX 3070);
+replays take seconds per mode.
+
+```powershell
+go build -o "$env:TEMP/run-dreambench.exe" ./bench/cmd/run-dreambench
+& "$env:TEMP/run-dreambench.exe" -mode fts5 -split test -dream-capture snap.json -out capture.json
+& "$env:TEMP/run-dreambench.exe" -mode fts5 -split test -dream-replay snap.json -dream-apply-supersession -out apply.json
+```
+
+### LongMemEval-S with dreaming
+
+A stratified sample of 40 questions (seed 7, the same questions in every
+mode) was measured with dreaming. Capture used fts5 at workers=2 with the
+resumable per-question JSONL log, then all modes replayed the same captured
+output. No-dream control rows for the identical sample (36 scored questions,
+4 abstention excluded):
+
+| Mode | Recall@1 | Recall@3 | Recall@5 | All@5 | MRR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fts5 | 0.778 | 0.889 | 0.917 | 0.722 | 0.845 |
+| hybrid-deterministic | 0.750 | 0.889 | 0.944 | 0.694 | 0.823 |
+| hybrid-qwen | 0.861 | 0.917 | 0.917 | 0.833 | 0.893 |
+
+Dream rows, replayed from the captured output:
+
+| Mode | Recall@1 | Recall@3 | Recall@5 | All@5 | MRR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fts5 + dream | 0.778 | 0.889 | 0.917 | 0.667 | 0.845 |
+| hybrid-deterministic + dream | 0.750 | 0.917 | 0.917 | 0.639 | 0.838 |
+| hybrid-qwen + dream | 0.806 | 0.889 | 0.889 | 0.722 | 0.852 |
+
+Recall@1 dream-minus-control deltas: fts5 0.000, hybrid-deterministic
+0.000, hybrid-qwen -0.056.
+
+**Dreaming does not improve top-rank retrieval on this benchmark.**
+Recall@1 is flat for fts5 and hybrid-deterministic and drops two questions
+for hybrid-qwen, and All@5 falls in every mode (most sharply qwen, 0.833
+to 0.722) because derived cues and facts compete with source sessions for
+top-5 slots. The one consistent per-type gain is multi-session (Recall@1
+0.778 to 0.889 fts5, 0.667 to 0.889 deterministic, 0.778 to 0.889 qwen),
+where derived cues bridge vocabulary across sessions;
+single-session-preference does not benefit — flat at zero for fts5 and
+deterministic, and qwen loses its only hit (0.500 to 0.000, n=2). The
+sample is small (36 scored questions, 2-10 per type), so one question
+swings a per-type rate by 0.1-0.5 and only the cross-mode consistency of
+the multi-session gain is trustworthy. Derived facts and cues are scored
+back to their source session: a hit on derived content counts as a hit on
+the session it was extracted from.
+
+The extraction cost is material: capturing this sample took 5 hours 49
+minutes on the RTX 3070 (about 8.5M prompt and 2.4M completion tokens for
+40 questions, roughly 21k derived facts) — about 8.7 minutes of GPU time
+per question. The supersede operation never fired on this dataset, so the
+apply/no-apply distinction is untested here. Combined with the flat or
+negative retrieval effect above, dreaming a LongMemEval-style corpus of
+this size is not worthwhile for retrieval alone; the DreamBench results
+show the mechanism working only where a real vocabulary gap exists.

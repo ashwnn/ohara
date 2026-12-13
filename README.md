@@ -87,9 +87,17 @@ in SQLite's `memory_jobs.last_error`. The CLI exits nonzero on failure.
 ## What the evidence supports
 
 [BENCHMARKS.md](BENCHMARKS.md) reports search ranks, pack relevance, token
-efficiency and empty-context cases. Both tested modes missed a paraphrase
-about which component owns persistence. Hybrid used token hashes, so the
-results cannot establish semantic recall. The pack budget covers selection.
+efficiency and empty-context cases, plus measured dreaming results. On the
+held-out DreamBench test split, dreaming roughly doubled pack recall in every
+retrieval mode; combined with supersession application it removed measured
+stale-memory contamination, at the cost of lower pack precision. On
+LongMemEval-S (500 questions, per-question isolation), fts5 reaches
+Recall@5 0.955 without dreaming, and dreaming was neutral to slightly
+negative there — it helps where a real vocabulary gap exists, not where
+lexical overlap is already high. Both tested modes missed a paraphrase
+about which component owns persistence. Hash-embedded hybrid rows are a
+control and cannot establish semantic recall; the local-embedding rows use
+Qwen3-Embedding-0.6B. The pack budget covers selection.
 Prime formatting and explanations can add tokens afterward
 ([rendering tests](internal/store/task_context_test.go)).
 

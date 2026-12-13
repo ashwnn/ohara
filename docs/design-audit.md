@@ -146,7 +146,25 @@ of task terms.
   feedback or sync. The next evaluation should compare the same repository
   tasks with no memory, a checked-in decision log and Ohara. Grade patches
   with hidden tests and record total prompt tokens and stale advice followed.
-  LongMemEval-S hybrid remains invalid. No official dataset run was made.
 - Fallback search over queries with twelve or more terms still requires two
   matching terms per result. A long question whose only match is one rare
   identifier returns nothing.
+
+## Dreaming follow-up (measured after this audit)
+
+Since this audit, the official LongMemEval-S dataset was run with
+per-question isolation (500 questions, 470 scored): fts5 Recall@5 0.955
+and MRR 0.874 without any dreaming, so the "no official dataset run" gap
+above is closed. Offline dreaming (local-model cue generation, fact
+extraction and supersession proposals) was added and measured on the
+held-out DreamBench test split: pack recall roughly doubled in every
+retrieval mode, and supersession application removed measured stale-memory
+contamination, at the cost of lower pack precision. On a 40-question
+LongMemEval-S sample, dreaming was neutral for fts5 and slightly negative
+for dense retrieval, so it is not a general retrieval win. Buried-fact
+pack recall remains zero and one of four abstention queries still injects
+a nonempty pack. Full tables and caveats are in
+[../BENCHMARKS.md](../BENCHMARKS.md). The audit's core tradeoffs stand:
+dreaming improves what retrieval finds where a vocabulary gap exists,
+not what pack selection surfaces, and neither measurement establishes
+that agents produce better patches.

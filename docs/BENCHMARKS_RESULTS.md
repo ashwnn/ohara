@@ -1,5 +1,14 @@
 # Ohara Benchmark Results
 
+> **Superseded.** The fixture numbers below predate the retrieval and
+> dreaming work measured in [../BENCHMARKS.md](../BENCHMARKS.md), which is
+> the authoritative reference. In particular, the official LongMemEval-S
+> 500-question run left unfilled here has since been measured with
+> per-question isolation: fts5 Recall@5 0.955 / MRR 0.874 without dreaming.
+> Those numbers measure retrieval recall of answer sessions, not an
+> LLM-judged answer score, and are not comparable to Mem0's judge-based
+> numbers below.
+
 Last updated: 2026-06-23. Numbers marked **internal fixture** use Ohara's built-in deterministic test fixtures and are not directly comparable to external systems. Numbers marked **official dataset** use the LongMemEval-S 500Q cleaned dataset.
 
 ## LongMemEval (Session-Distance Recall)
