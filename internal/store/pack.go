@@ -5,6 +5,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ashwnn/ohara/internal/token"
@@ -16,8 +17,7 @@ const (
 )
 
 // BuildPack assembles a context pack from memory items within a token budget.
-// Follows the Ohara v2 spec: always include global items, then project items
-// up to budget.
+// Task requests require matching evidence before spending the budget.
 func (s *Store) BuildPack(p PackParams) (*PackResult, error) {
 	selection, err := s.selectContext(p)
 	if err != nil {
@@ -99,10 +99,17 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 		return nil, fmt.Errorf("build pack: collect candidates: %w", err)
 	}
 	candidates = FilterByTrustLevel(candidates, p.LowTrust)
+	// Observational memories belong only to the session that created them.
+	candidates = slices.DeleteFunc(candidates, func(item MemoryItem) bool {
+		return item.Classification == "observational" && (strings.TrimSpace(p.SessionID) == "" || item.SessionID != p.SessionID)
+	})
 	if len(candidates) == 0 {
 		return result, nil
 	}
 
+	if strings.TrimSpace(p.Task) != "" {
+		restrictTaskRanks(candidates, p)
+	}
 	scoredCandidates, err := s.scorePackCandidates(candidates, p)
 	if err != nil {
 		return nil, fmt.Errorf("build pack: score candidates: %w", err)
@@ -111,10 +118,9 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 	remainingBudget := budget - 20 // reserve for section headers
 	for i := range scoredCandidates {
 		cand := scoredCandidates[i]
-		// Observational memories belong only to the session that created them.
-		if cand.Item.Classification == "observational" && (strings.TrimSpace(p.SessionID) == "" || cand.Item.SessionID != p.SessionID) {
+		if _, matched := p.taskRanks[cand.Item.ID]; p.taskRanks != nil && !matched {
 			if p.Explain {
-				result.explain = append(result.explain, cand.Explain(false, "excluded: observational memory outside session scope"))
+				result.explain = append(result.explain, cand.Explain(false, "excluded: insufficient task overlap"))
 			}
 			continue
 		}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ashwnn/ohara/internal/token"
 )
@@ -153,6 +154,51 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 		return out[i].UpdatedAt > out[j].UpdatedAt
 	})
 	return out, nil
+}
+
+func taskWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+func restrictTaskRanks(items []MemoryItem, p PackParams) {
+	raw, _ := parseTemporalFilters(p.Task)
+	terms := map[string][]string{}
+	for _, word := range taskWords(raw) {
+		if _, skip := ftsFallbackStopWords[word]; skip || len(word) < 2 {
+			continue
+		}
+		variants := buildFallbackTerms(word)
+		if len(variants) == 0 {
+			variants = []string{word}
+		}
+		terms[word] = variants
+	}
+	minimum := min(2, len(terms))
+	best := max(1, minimum)
+	hits := make(map[int64]int, len(p.taskRanks))
+	for _, item := range items {
+		if _, ok := p.taskRanks[item.ID]; !ok {
+			continue
+		}
+		words := map[string]bool{}
+		for _, word := range taskWords(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.TriggerCondition) {
+			words[word] = true
+		}
+		for _, variants := range terms {
+			for _, variant := range variants {
+				if words[variant] {
+					hits[item.ID]++
+					break
+				}
+			}
+		}
+		best = max(best, hits[item.ID])
+	}
+	for id := range p.taskRanks {
+		if hits[id] < best {
+			delete(p.taskRanks, id)
+		}
+	}
 }
 
 func taskCandidateEligible(item MemoryItem, p PackParams) bool {
