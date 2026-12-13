@@ -57,7 +57,7 @@ type OperationError struct {
 }
 
 const (
-	cuesVersion      = 1
+	cuesVersion      = 2
 	factsVersion     = 1
 	supersedeVersion = 1
 	maxErrorDetails  = 20
@@ -307,14 +307,25 @@ Return JSON with exactly four questions a developer might ask that this note ans
 		if err := json.Unmarshal(data, &parsed); err != nil {
 			return err
 		}
-		if len(parsed.Questions) != 4 || len(parsed.Keywords) > 8 {
-			return errors.New("expected four questions and at most eight keywords")
+		if len(parsed.Questions) != 4 {
+			return errors.New("expected four questions")
 		}
-		for _, text := range append(append([]string{}, parsed.Questions...), parsed.Keywords...) {
-			if strings.TrimSpace(text) == "" || len(text) > 500 {
+		for _, question := range parsed.Questions {
+			if strings.TrimSpace(question) == "" || len(question) > 500 {
 				return errors.New("invalid cue")
 			}
 		}
+		keywords := make([]string, 0, len(parsed.Keywords))
+		for _, keyword := range parsed.Keywords {
+			if strings.TrimSpace(keyword) == "" || len(keyword) > 500 {
+				continue
+			}
+			keywords = append(keywords, keyword)
+		}
+		if len(keywords) > 8 {
+			keywords = keywords[:8]
+		}
+		parsed.Keywords = keywords
 		output = parsed
 		return nil
 	})
