@@ -170,6 +170,16 @@ func TestRunSupersede(t *testing.T) {
 			if err != nil || report.Errors != 0 || report.SupersessionsProposed != tc.proposed || report.SupersessionsApplied != tc.applied {
 				t.Fatalf("report=%+v err=%v", report, err)
 			}
+			if len(report.Proposals) != tc.proposed {
+				t.Fatalf("proposals=%+v, want %d", report.Proposals, tc.proposed)
+			}
+			if tc.proposed != 0 {
+				proposal := report.Proposals[0]
+				if proposal.OlderID != old || proposal.NewerID != current || proposal.Relation != "supersedes" ||
+					proposal.Confidence != tc.confidence || proposal.Applied != tc.apply {
+					t.Fatalf("proposal=%+v", proposal)
+				}
+			}
 			var accesses int
 			if err := s.QueryRow(`SELECT sum(access_count) FROM memory_items WHERE id IN (?, ?)`, old, current).Scan(&accesses); err != nil || accesses != 0 {
 				t.Fatalf("dreaming recorded retrieval accesses: count=%d err=%v", accesses, err)

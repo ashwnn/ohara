@@ -95,7 +95,7 @@ Choose supersedes only if the newer memory replaces the older one, not merely if
 			continue
 		}
 		r.dbMu.Lock()
-		err = r.proposeSupersession(a, b, result)
+		err = r.proposeSupersession(a, b, response.Confidence, result)
 		r.dbMu.Unlock()
 		if err != nil {
 			result.Errors++
@@ -106,7 +106,7 @@ Choose supersedes only if the newer memory replaces the older one, not merely if
 	return failures
 }
 
-func (r *runner) proposeSupersession(a, b store.MemoryItem, result *taskResult) error {
+func (r *runner) proposeSupersession(a, b store.MemoryItem, confidence float64, result *taskResult) error {
 	old, err := r.store.PeekMemory(a.ID)
 	if err != nil {
 		return fmt.Errorf("load older memory: %w", err)
@@ -125,12 +125,16 @@ func (r *runner) proposeSupersession(a, b store.MemoryItem, result *taskResult) 
 		return fmt.Errorf("add supersedes relation: %w", err)
 	}
 	result.SupersessionsProposed++
+	proposal := SupersessionProposal{OlderID: old.ID, NewerID: newer.ID, Relation: store.RelationSupersedes, Confidence: confidence}
 	if r.opts.ApplySupersession {
 		if _, err := r.store.UpdateMemory(old.ID, store.UpdateMemoryParams{SupersededBy: &newer.ID}); err != nil {
+			result.Proposals = append(result.Proposals, proposal)
 			return fmt.Errorf("apply supersession: %w", err)
 		}
 		result.SupersessionsApplied++
+		proposal.Applied = true
 	}
+	result.Proposals = append(result.Proposals, proposal)
 	return nil
 }
 

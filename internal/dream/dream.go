@@ -28,17 +28,26 @@ type Options struct {
 }
 
 type Report struct {
-	Processed             int              `json:"processed"`
-	CuesWritten           int              `json:"cues_written"`
-	FactsCreated          int              `json:"facts_created"`
-	FactsRejected         int              `json:"facts_rejected"`
-	SupersessionsProposed int              `json:"supersessions_proposed"`
-	SupersessionsApplied  int              `json:"supersessions_applied"`
-	Errors                int              `json:"errors"`
-	PromptTokens          int              `json:"prompt_tokens"`
-	CompletionTokens      int              `json:"completion_tokens"`
-	Wall                  time.Duration    `json:"wall"`
-	ErrorDetails          []OperationError `json:"error_details,omitempty"`
+	Processed             int                    `json:"processed"`
+	CuesWritten           int                    `json:"cues_written"`
+	FactsCreated          int                    `json:"facts_created"`
+	FactsRejected         int                    `json:"facts_rejected"`
+	SupersessionsProposed int                    `json:"supersessions_proposed"`
+	SupersessionsApplied  int                    `json:"supersessions_applied"`
+	Errors                int                    `json:"errors"`
+	PromptTokens          int                    `json:"prompt_tokens"`
+	CompletionTokens      int                    `json:"completion_tokens"`
+	Wall                  time.Duration          `json:"wall"`
+	ErrorDetails          []OperationError       `json:"error_details,omitempty"`
+	Proposals             []SupersessionProposal `json:"proposals,omitempty"`
+}
+
+type SupersessionProposal struct {
+	OlderID    int64   `json:"older_id"`
+	NewerID    int64   `json:"newer_id"`
+	Relation   string  `json:"relation"`
+	Confidence float64 `json:"confidence"`
+	Applied    bool    `json:"applied"`
 }
 
 type OperationError struct {
@@ -54,6 +63,10 @@ const (
 	maxErrorDetails  = 20
 	maxErrorLength   = 512
 )
+
+func PromptVersions() map[string]int {
+	return map[string]int{"cues": cuesVersion, "facts": factsVersion, "supersede": supersedeVersion}
+}
 
 type runner struct {
 	store  *store.Store
@@ -203,6 +216,7 @@ send:
 		report.FactsRejected += result.FactsRejected
 		report.SupersessionsProposed += result.SupersessionsProposed
 		report.SupersessionsApplied += result.SupersessionsApplied
+		report.Proposals = append(report.Proposals, result.Proposals...)
 		report.Errors += result.Errors
 		report.PromptTokens += result.PromptTokens
 		report.CompletionTokens += result.CompletionTokens
