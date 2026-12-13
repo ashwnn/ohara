@@ -2,9 +2,11 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ashwnn/ohara/internal/redact"
 )
@@ -85,9 +87,9 @@ func (s *Store) ListDreamMemories(op, project string, version, limit int) ([]Mem
 		m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from,
 		m.dream_keys, m.derived_from, 0 AS relevance_score
 		FROM memory_items m LEFT JOIN dream_progress p ON p.memory_id = m.id AND p.op = ?
-		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + `
+		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + `
 		AND (p.memory_id IS NULL OR p.prompt_version < ? OR p.source_updated_at <> m.updated_at`
-	args := []any{op, version}
+	args := []any{op, "now", "now", version}
 	if op == "cues" {
 		query += ` OR m.dream_version < ?`
 		args = append(args, version)
@@ -248,19 +250,36 @@ func (s *Store) FinishDreamJob(id int64, op string, version int, sourceUpdatedAt
 }
 
 // AddDreamFact creates an idempotent, source-scoped derived discovery.
-func (s *Store) AddDreamFact(source MemoryItem, text, keys string) (int64, error) {
+func (s *Store) AddDreamFact(source MemoryItem, text, keys string) (int64, bool, error) {
 	text = strings.TrimSpace(text)
+	normalized := strings.Join(strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}), " ")
+	key := hashNormalized(fmt.Sprintf("dream fact %d %s", source.ID, normalized))
+	find := func() (int64, error) {
+		var id int64
+		err := s.db.QueryRow(`SELECT id FROM memory_items WHERE derived_from = ? AND idempotency_key = ?`, source.ID, key).Scan(&id)
+		return id, err
+	}
+	if id, err := find(); err == nil {
+		return id, false, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("find dream fact: %w", err)
+	}
 	id, err := s.AddMemory(AddMemoryParams{
 		ProjectID: source.ProjectID, SessionID: source.SessionID, Scope: source.Scope,
 		Domain: source.Domain, TrustLevel: source.TrustLevel, Kind: MemoryKindDiscovery,
 		Classification: "tactical", Title: text, Body: text, Source: "dream", WrittenBy: "dream",
-		IdempotencyKey: hashNormalized(fmt.Sprintf("dream fact %d %s", source.ID, text)),
+		IdempotencyKey: key,
 		dreamKeys:      keys, derivedFrom: &source.ID,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("add dream fact: %w", err)
+		if existing, findErr := find(); findErr == nil {
+			return existing, false, nil
+		}
+		return 0, false, fmt.Errorf("add dream fact: %w", err)
 	}
-	return id, nil
+	return id, true, nil
 }
 
 // DreamRun is the durable summary of one explicit dream invocation.

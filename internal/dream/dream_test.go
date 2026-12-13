@@ -1,0 +1,356 @@
+package dream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ashwnn/ohara/internal/store"
+)
+
+func testStore(t *testing.T) *store.Store {
+	t.Helper()
+	s, err := store.New(store.Config{DataDir: t.TempDir(), NoJobWorker: true, RetrievalMode: "fts5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func addMemory(t *testing.T, s *store.Store, p store.AddMemoryParams) int64 {
+	t.Helper()
+	if p.ProjectID == "" {
+		p.ProjectID = "ledger"
+	}
+	if p.Kind == "" {
+		p.Kind = store.MemoryKindPattern
+	}
+	id, err := s.AddMemory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func fakeLLM(t *testing.T, content func(string) string) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/v1/chat/completions" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		var req struct {
+			Model          string  `json:"model"`
+			Temperature    float64 `json:"temperature"`
+			ResponseFormat struct {
+				Type string `json:"type"`
+			} `json:"response_format"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Model != "test-model" || req.Temperature != 0 || req.ResponseFormat.Type != "json_object" {
+			t.Errorf("unexpected chat parameters: %+v", req)
+		}
+		var prompt strings.Builder
+		for _, message := range req.Messages {
+			prompt.WriteString(message.Content)
+			prompt.WriteByte('\n')
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content(prompt.String())}}},
+			"usage":   map[string]int{"prompt_tokens": 11, "completion_tokens": 6},
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+func TestRunCuesIncremental(t *testing.T) {
+	s := testStore(t)
+	id := addMemory(t, s, store.AddMemoryParams{Title: "Storage boundary", Body: "Keep SQL inside the repository package."})
+	server, calls := fakeLLM(t, func(string) string {
+		return `{"questions":["which component owns persistence","where are SQL statements","who manages storage","which package keeps queries"],"keywords":["persistence","database"]}`
+	})
+	opts := Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}}
+	report, err := Run(context.Background(), s, opts)
+	if err != nil || report.Processed != 1 || report.CuesWritten != 1 || report.Errors != 0 ||
+		report.PromptTokens != 11 || report.CompletionTokens != 6 || calls.Load() != 1 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+	item, err := s.GetMemory(id)
+	if err != nil || !strings.Contains(item.DreamKeys, "persistence") {
+		t.Fatalf("stored cues: %+v err=%v", item, err)
+	}
+	items, err := s.SearchMemories("which component owns persistence", "ledger", "", "", "", "", 10, "")
+	if err != nil || len(items) != 1 || items[0].ID != id || items[0].DreamKeys != "" {
+		t.Fatalf("cue search: %+v err=%v", items, err)
+	}
+	report, err = Run(context.Background(), s, opts)
+	if err != nil || report.Processed != 0 || calls.Load() != 1 {
+		t.Fatalf("second run=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+}
+
+func TestRunFactsGroundingAndDedupe(t *testing.T) {
+	s := testStore(t)
+	source := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindPostmortem, Title: "Transcript",
+		Body: strings.Repeat("Repository layer owns persistence and stores invoice events after commit. ", 100), SessionID: "s1"})
+	server, _ := fakeLLM(t, func(string) string {
+		return `{"facts":[{"text":"Repository layer owns persistence.","keywords":["storage"]},{"text":"Repository layer owns persistence.","keywords":[]},{"text":"The moon is made entirely of caramel.","keywords":["astronomy"]}]}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"facts"}})
+	if err != nil || report.FactsCreated != 1 || report.FactsRejected != 1 || report.Errors != 0 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	items, err := s.GetMemories("ledger", "", store.MemoryKindDiscovery, "", 10)
+	if err != nil || len(items) != 1 || items[0].DerivedFrom == nil || *items[0].DerivedFrom != source ||
+		items[0].SessionID != "s1" || items[0].Body != "Repository layer owns persistence." ||
+		items[0].Source != "dream" || items[0].WrittenBy != "dream" || items[0].DreamKeys != "storage" {
+		t.Fatalf("derived facts: %+v err=%v", items, err)
+	}
+	if _, err := s.Exec(`UPDATE memory_items SET updated_at = '2099-01-01T00:00:00.000' WHERE id = ?`, source); err != nil {
+		t.Fatal(err)
+	}
+	report, err = Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"facts"}})
+	if err != nil || report.FactsCreated != 0 || report.FactsRejected != 1 {
+		t.Fatalf("rerun duplicated facts: report=%+v err=%v", report, err)
+	}
+}
+
+func TestRunSupersede(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		confidence float64
+		apply      bool
+		proposed   int
+		applied    int
+	}{
+		{"propose only", 0.9, false, 1, 0},
+		{"apply", 0.9, true, 1, 1},
+		{"low confidence", 0.79, true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			old := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDecision, Title: "Cache backend", Body: "Use a local cache."})
+			current := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDecision, Title: "Cache backend", Body: "Use Redis cache."})
+			for id, ts := range map[int64]string{old: "2020-01-01T00:00:00.000", current: "2021-01-01T00:00:00.000"} {
+				if _, err := s.Exec(`UPDATE memory_items SET created_at = ? WHERE id = ?`, ts, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server, _ := fakeLLM(t, func(prompt string) string {
+				if strings.Index(prompt, "Use a local cache.") > strings.Index(prompt, "Use Redis cache.") {
+					t.Errorf("older A and newer B were reversed: %s", prompt)
+				}
+				return fmt.Sprintf(`{"relation":"supersedes","confidence":%.2f,"reason":"backend changed"}`, tc.confidence)
+			})
+			report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model",
+				Ops: []string{"supersede"}, ApplySupersession: tc.apply})
+			if err != nil || report.Errors != 0 || report.SupersessionsProposed != tc.proposed || report.SupersessionsApplied != tc.applied {
+				t.Fatalf("report=%+v err=%v", report, err)
+			}
+			var accesses int
+			if err := s.QueryRow(`SELECT sum(access_count) FROM memory_items WHERE id IN (?, ?)`, old, current).Scan(&accesses); err != nil || accesses != 0 {
+				t.Fatalf("dreaming recorded retrieval accesses: count=%d err=%v", accesses, err)
+			}
+			item, err := s.GetMemory(old)
+			if err != nil || (item.SupersededBy != nil) != (tc.applied == 1) ||
+				(item.SupersededBy != nil && *item.SupersededBy != current) {
+				t.Fatalf("old item=%+v err=%v", item, err)
+			}
+			related, err := s.GetRelated(current, "supersedes")
+			if err != nil || len(related) != tc.proposed {
+				t.Fatalf("relations=%+v err=%v", related, err)
+			}
+		})
+	}
+}
+
+func TestMalformedJSONRetriesOnce(t *testing.T) {
+	s := testStore(t)
+	addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})
+	server, calls := fakeLLM(t, func(string) string { return `{"questions":` })
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+	if err != nil || report.Processed != 1 || report.Errors != 1 || calls.Load() != 2 ||
+		report.PromptTokens != 22 || report.CompletionTokens != 12 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+}
+
+func TestMalformedJSONRepair(t *testing.T) {
+	s := testStore(t)
+	addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})
+	var replies atomic.Int64
+	server, calls := fakeLLM(t, func(string) string {
+		if replies.Add(1) == 1 {
+			return "{"
+		}
+		return `{"questions":["where is SQL","where are queries","which package owns storage","how is persistence organized"],"keywords":["database"]}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+	if err != nil || report.CuesWritten != 1 || report.Errors != 0 || calls.Load() != 2 ||
+		report.PromptTokens != 22 || report.CompletionTokens != 12 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+}
+
+func TestConcurrencyAndProjectLimit(t *testing.T) {
+	s := testStore(t)
+	for i := range 4 {
+		addMemory(t, s, store.AddMemoryParams{Title: fmt.Sprintf("Ledger %d", i), Body: "Storage note."})
+	}
+	addMemory(t, s, store.AddMemoryParams{ProjectID: "other", Title: "Other", Body: "Other note."})
+	var active, peak, calls atomic.Int64
+	gate := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		if calls.Add(1) == 2 {
+			close(gate)
+		}
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": `{"questions":["question one","question two","question three","question four"],"keywords":[]}`}}},
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL, Ops: []string{"cues"},
+		Project: "ledger", Limit: 2, Concurrency: 2, Timeout: 3 * time.Second})
+	if err != nil || report.Processed != 2 || report.CuesWritten != 2 || calls.Load() != 2 || peak.Load() != 2 {
+		t.Fatalf("report=%+v calls=%d peak=%d err=%v", report, calls.Load(), peak.Load(), err)
+	}
+}
+
+func TestSupersedeRequiresStrictlyNewerMemory(t *testing.T) {
+	s := testStore(t)
+	for _, body := range []string{"Use a local cache.", "Use Redis cache."} {
+		id := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDecision, Title: "Cache backend", Body: body})
+		if _, err := s.Exec(`UPDATE memory_items SET created_at = '2020-01-01T00:00:00.000' WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server, calls := fakeLLM(t, func(string) string {
+		return `{"relation":"supersedes","confidence":1,"reason":"changed"}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model",
+		Ops: []string{"supersede"}, ApplySupersession: true})
+	if err != nil || report.SupersessionsProposed != 0 || report.SupersessionsApplied != 0 || calls.Load() != 0 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+}
+
+func TestHTTPFailureIsRetryableWithoutRepair(t *testing.T) {
+	s := testStore(t)
+	addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	opts := Options{BaseURL: server.URL, Ops: []string{"cues"}}
+	for i := int64(1); i <= 2; i++ {
+		report, err := Run(context.Background(), s, opts)
+		if err != nil || report.Processed != 1 || report.Errors != 1 || calls.Load() != i {
+			t.Fatalf("run=%d report=%+v calls=%d err=%v", i, report, calls.Load(), err)
+		}
+	}
+}
+
+func TestCancellationStopsRequest(t *testing.T) {
+	s := testStore(t)
+	addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("server did not observe cancellation")
+		}
+	}))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(ctx, s, Options{BaseURL: server.URL, Ops: []string{"cues"}})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("run error=%v, want context cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellation did not stop dream worker")
+	}
+}
+
+func TestRetrievalDoesNotCallModel(t *testing.T) {
+	s := testStore(t)
+	addMemory(t, s, store.AddMemoryParams{Title: "Storage boundary", Body: "Keep SQL inside the repository package."})
+	server, calls := fakeLLM(t, func(string) string {
+		return `{"questions":["which component owns persistence","where are SQL statements","who manages storage","which package keeps queries"],"keywords":["persistence"]}`
+	})
+	if _, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}}); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	query := "which component owns persistence"
+	items, err := s.SearchMemories(query, "ledger", "", "", "", "", 10, "")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("search: %+v err=%v", items, err)
+	}
+	pack, err := s.BuildPack(store.PackParams{ProjectID: "ledger", Task: query})
+	if err != nil || pack.ItemCount != 1 {
+		t.Fatalf("pack: %+v err=%v", pack, err)
+	}
+	prime, _, err := s.BuildPrime(store.PackParams{ProjectID: "ledger", Task: query}, "md", false)
+	if err != nil || !strings.Contains(prime, "Storage boundary") || calls.Load() != 1 {
+		t.Fatalf("prime=%q calls=%d err=%v", prime, calls.Load(), err)
+	}
+}

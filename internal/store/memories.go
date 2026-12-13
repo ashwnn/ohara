@@ -235,6 +235,20 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 // GetMemory retrieves a single memory item by ID.
 func (s *Store) GetMemory(id int64) (*MemoryItem, error) {
+	item, err := s.PeekMemory(id)
+	if err != nil {
+		return nil, err
+	}
+
+	// Update access stats for this retrieval (non-fatal, best-effort).
+	// Synchronous to avoid SQLITE_BUSY races in tests.
+	_ = s.logAccessStats(id)
+
+	return item, nil
+}
+
+// PeekMemory retrieves a memory without recording an access.
+func (s *Store) PeekMemory(id int64) (*MemoryItem, error) {
 	row := s.db.QueryRow(
 		`SELECT id, created_at, updated_at, project_id, actor_id, kind, scope, title, body, tags,
 		        source, status, superseded_by, expires_at,
@@ -246,16 +260,7 @@ func (s *Store) GetMemory(id int64) (*MemoryItem, error) {
 		 FROM memory_items WHERE id = ?`,
 		id,
 	)
-	item, err := s.scanMemoryItem(row)
-	if err != nil {
-		return nil, err
-	}
-
-	// Update access stats for this retrieval (non-fatal, best-effort).
-	// Synchronous to avoid SQLITE_BUSY races in tests.
-	_ = s.logAccessStats(id)
-
-	return item, nil
+	return s.scanMemoryItem(row)
 }
 
 // logAccessStats updates access_count and last_accessed for a memory item.

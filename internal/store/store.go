@@ -1085,7 +1085,7 @@ func (s *Store) Close() error {
 }
 
 // Current schema version — increment by 1 for each new migration.
-const currentSchemaVersion = 33
+const currentSchemaVersion = 34
 
 func (s *Store) migrate() error {
 	// Bootstrap schema_version table first so we can track applied migrations.
@@ -1894,6 +1894,13 @@ func (s *Store) applyMigration(version int) error {
 				completion_tokens INTEGER NOT NULL,
 				errors INTEGER NOT NULL
 			)`); err != nil {
+			return err
+		}
+
+	case 34:
+		if _, err := s.execHook(s.db, `CREATE UNIQUE INDEX IF NOT EXISTS idx_dream_fact_key
+			ON memory_items(derived_from, idempotency_key)
+			WHERE derived_from IS NOT NULL AND idempotency_key <> ''`); err != nil {
 			return err
 		}
 

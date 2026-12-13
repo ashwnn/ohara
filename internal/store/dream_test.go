@@ -117,6 +117,14 @@ func TestDreamProgressAndDerivedFact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	invalid, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern,
+		Title: "Invalidated", Body: "Old note."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE memory_items SET valid_to = '2000-01-01T00:00:00Z' WHERE id = ?`, invalid); err != nil {
+		t.Fatal(err)
+	}
 	source, err := s.GetMemory(id)
 	if err != nil {
 		t.Fatal(err)
@@ -156,13 +164,13 @@ func TestDreamProgressAndDerivedFact(t *testing.T) {
 	if items := list("cues", 1, 0); len(items) != 1 {
 		t.Fatalf("updated source must invalidate: %+v", items)
 	}
-	factID, err := s.AddDreamFact(*source, "Repository layer owns persistence.", "database storage")
-	if err != nil {
-		t.Fatal(err)
+	factID, created, err := s.AddDreamFact(*source, "Repository layer owns persistence.", "database storage")
+	if err != nil || !created {
+		t.Fatalf("first fact: created=%t err=%v", created, err)
 	}
-	again, err := s.AddDreamFact(*source, "Repository layer owns persistence.", "database storage")
-	if err != nil || again != factID {
-		t.Fatalf("duplicate fact: id=%d again=%d err=%v", factID, again, err)
+	again, created, err := s.AddDreamFact(*source, "repository layer owns persistence!", "database storage")
+	if err != nil || again != factID || created {
+		t.Fatalf("duplicate fact: id=%d again=%d created=%t err=%v", factID, again, created, err)
 	}
 	fact, err := s.GetMemory(factID)
 	if err != nil {
@@ -190,6 +198,23 @@ func TestRecordDreamRun(t *testing.T) {
 		Scan(&model, &ops, &processed, &prompt, &completion, &failures)
 	if err != nil || model != "local" || ops != "cues" || processed != 2 || prompt != 10 || completion != 3 || failures != 1 {
 		t.Fatalf("run model=%s ops=%s counts=%d/%d/%d/%d err=%v", model, ops, processed, prompt, completion, failures, err)
+	}
+}
+
+func TestDreamFactIndexUpgrade(t *testing.T) {
+	s := dreamTestStore(t)
+	if _, err := s.db.Exec(`DROP INDEX idx_dream_fact_key; DELETE FROM schema_version WHERE version = 34`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_dream_fact_key'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("index count=%d err=%v", count, err)
 	}
 }
 
