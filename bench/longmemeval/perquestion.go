@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/internal/store"
 )
 
@@ -434,7 +435,7 @@ func RunPerQuestionRecords(ctx context.Context, records []LongMemEvalArrayRecord
 		Cases:             make([]PerQuestionCase, len(selected)),
 	}
 	if mode == "hybrid" {
-		report.Embedder = "deterministic-test (hash embedder, not semantic)"
+		report.Embedder = perQuestionEmbedder()
 	}
 	for _, rec := range selected {
 		report.SelectedByType[rec.QuestionType]++
@@ -609,6 +610,16 @@ func haystackSeedParams(rec LongMemEvalArrayRecord) []store.BulkSeedMemoryParams
 	return params
 }
 
+// perQuestionEmbedder names the embedder a hybrid per-question run uses: the
+// OHARA_BENCH_EMBEDDING_* override's backend/model when configured, otherwise
+// the deterministic hash embedder.
+func perQuestionEmbedder() string {
+	if _, ok := embedenv.FromEnv(); ok {
+		return embedenv.HybridEmbedderLabel()
+	}
+	return embedenv.DeterministicBackend + " (hash embedder, not semantic)"
+}
+
 func seedQuestionStore(rec LongMemEvalArrayRecord, mode string) (*store.Store, func(), []int64, error) {
 	tmp, err := os.MkdirTemp("", "ohara-bench-lme-pq-")
 	if err != nil {
@@ -621,9 +632,7 @@ func seedQuestionStore(rec LongMemEvalArrayRecord, mode string) (*store.Store, f
 	cfg.SQLiteTempStoreMemory = true
 	cfg.RetrievalMode = "fts5"
 	if mode == "hybrid" {
-		cfg.RetrievalMode = "hybrid"
-		cfg.EmbeddingBackend = "deterministic-test"
-		cfg.EmbeddingDim = 128
+		embedenv.ConfigureHybrid(&cfg)
 	}
 	s, err := store.New(cfg)
 	if err != nil {

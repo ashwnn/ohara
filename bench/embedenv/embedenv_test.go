@@ -72,3 +72,59 @@ func TestProbe(t *testing.T) {
 		t.Fatalf("non-openai backends are not probed: %v", err)
 	}
 }
+
+func TestHybridLabelsWithoutOverride(t *testing.T) {
+	clearEnv(t)
+	if got := HybridSweepName(); got != "hybrid-deterministic" {
+		t.Fatalf("sweep name = %q", got)
+	}
+	if got := HybridEmbedderLabel(); got != "deterministic-test" {
+		t.Fatalf("embedder label = %q", got)
+	}
+	cfg := store.FallbackConfig("")
+	ConfigureHybrid(&cfg)
+	if cfg.RetrievalMode != "hybrid" || cfg.EmbeddingBackend != "deterministic-test" || cfg.EmbeddingDim != 128 {
+		t.Fatalf("unexpected hybrid config: %+v", cfg)
+	}
+}
+
+func TestHybridLabelsWithOverride(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("OHARA_BENCH_EMBEDDING_BACKEND", "OpenAI")
+	t.Setenv("OHARA_BENCH_EMBEDDING_MODEL", "qwen3-embedding")
+	t.Setenv("OHARA_BENCH_EMBEDDING_DIM", "1024")
+	if got := HybridSweepName(); got != "hybrid-openai" {
+		t.Fatalf("sweep name = %q", got)
+	}
+	if got := HybridEmbedderLabel(); got != "openai/qwen3-embedding" {
+		t.Fatalf("embedder label = %q", got)
+	}
+	cfg := store.FallbackConfig("")
+	ConfigureHybrid(&cfg)
+	if cfg.EmbeddingBackend != "openai" || cfg.EmbeddingModel != "qwen3-embedding" || cfg.EmbeddingDim != 1024 {
+		t.Fatalf("override not applied: %+v", cfg)
+	}
+
+	// Without an explicit model the label names the store default in effect.
+	t.Setenv("OHARA_BENCH_EMBEDDING_MODEL", "")
+	want := "openai/" + store.FallbackConfig("").EmbeddingModel
+	if got := HybridEmbedderLabel(); got != want {
+		t.Fatalf("embedder label = %q, want %q", got, want)
+	}
+}
+
+func TestEmbedderLabel(t *testing.T) {
+	cases := []struct {
+		cfg  store.Config
+		want string
+	}{
+		{store.Config{EmbeddingBackend: "deterministic-test", EmbeddingModel: "nomic-embed-text"}, "deterministic-test"},
+		{store.Config{EmbeddingBackend: "openai", EmbeddingModel: "m"}, "openai/m"},
+		{store.Config{EmbeddingBackend: "ollama"}, "ollama"},
+	}
+	for _, c := range cases {
+		if got := EmbedderLabel(c.cfg); got != c.want {
+			t.Errorf("EmbedderLabel(%+v) = %q, want %q", c.cfg, got, c.want)
+		}
+	}
+}

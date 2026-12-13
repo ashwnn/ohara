@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/ashwnn/ohara/bench/embedenv"
 	"github.com/ashwnn/ohara/internal/store"
 )
 
@@ -69,6 +70,9 @@ func TestRunBenchmark_Hybrid(t *testing.T) {
 	}
 	if report.RetrievalMode != "hybrid" {
 		t.Errorf("expected hybrid mode, got %s", report.RetrievalMode)
+	}
+	if want := embedenv.HybridEmbedderLabel(); report.Embedder != want {
+		t.Errorf("embedder = %q, want %q", report.Embedder, want)
 	}
 	fixture, err := LoadFixture("fixture.json")
 	if err != nil {

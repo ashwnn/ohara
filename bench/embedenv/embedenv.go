@@ -17,6 +17,14 @@ import (
 	"github.com/ashwnn/ohara/internal/store"
 )
 
+// Deterministic hybrid defaults shared by the harnesses when no override is
+// configured.
+const (
+	DeterministicBackend   = "deterministic-test"
+	DeterministicDim       = 128
+	DeterministicSweepName = "hybrid-deterministic"
+)
+
 // Override is the opt-in embedding configuration read from the environment.
 type Override struct {
 	Backend     string // OHARA_BENCH_EMBEDDING_BACKEND, e.g. "openai"
@@ -69,6 +77,51 @@ func (ov Override) ApplyTo(cfg *store.Config) {
 		cfg.EmbeddingDim = ov.Dim
 	}
 	cfg.EmbeddingQueryPrefix = ov.QueryPrefix
+}
+
+// SweepName is the sweep/report label for a hybrid run using this override,
+// e.g. "hybrid-openai".
+func (ov Override) SweepName() string {
+	return "hybrid-" + ov.Backend
+}
+
+// HybridSweepName returns the label for a harness's hybrid sweep mode:
+// the override's SweepName when one is configured, otherwise
+// DeterministicSweepName.
+func HybridSweepName() string {
+	if ov, ok := FromEnv(); ok {
+		return ov.SweepName()
+	}
+	return DeterministicSweepName
+}
+
+// ConfigureHybrid sets cfg up for the harnesses' hybrid mode: the
+// deterministic hash embedder by default, replaced by the environment
+// override when one is configured.
+func ConfigureHybrid(cfg *store.Config) {
+	cfg.RetrievalMode = "hybrid"
+	cfg.EmbeddingBackend = DeterministicBackend
+	cfg.EmbeddingDim = DeterministicDim
+	Apply(cfg)
+}
+
+// EmbedderLabel describes the embedder cfg uses: the bare backend name for
+// the deterministic hash embedder (or when no model is set), otherwise
+// "<backend>/<model>", e.g. "openai/qwen3-embedding".
+func EmbedderLabel(cfg store.Config) string {
+	if strings.EqualFold(cfg.EmbeddingBackend, DeterministicBackend) || cfg.EmbeddingModel == "" {
+		return cfg.EmbeddingBackend
+	}
+	return cfg.EmbeddingBackend + "/" + cfg.EmbeddingModel
+}
+
+// HybridEmbedderLabel returns the EmbedderLabel of the store a harness builds
+// for hybrid mode (store.FallbackConfig + ConfigureHybrid), so reports name
+// the backend and model actually in effect.
+func HybridEmbedderLabel() string {
+	cfg := store.FallbackConfig("")
+	ConfigureHybrid(&cfg)
+	return EmbedderLabel(cfg)
 }
 
 // Probe reports whether an "openai" override endpoint answers one embeddings

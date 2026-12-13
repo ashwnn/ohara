@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ashwnn/ohara/bench/embedenv"
 )
 
 func fixturePath() string {
@@ -458,6 +460,9 @@ func TestRunBenchmarkHybridMode(t *testing.T) {
 	}
 	if report.RetrievalMode != "hybrid" {
 		t.Errorf("retrieval mode = %q, want hybrid", report.RetrievalMode)
+	}
+	if want := embedenv.HybridEmbedderLabel(); report.Embedder != want {
+		t.Errorf("embedder = %q, want %q", report.Embedder, want)
 	}
 	fixture, err := LoadFixture(fixturePath())
 	if err != nil {

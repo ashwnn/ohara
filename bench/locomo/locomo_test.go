@@ -2,6 +2,8 @@ package locomo
 
 import (
 	"testing"
+
+	"github.com/ashwnn/ohara/bench/embedenv"
 )
 
 // TestLoadFixture_Valid verifies the deterministic fixture loads correctly.
@@ -66,6 +68,9 @@ func TestRunBenchmark_Hybrid(t *testing.T) {
 	}
 	if report.RetrievalMode != "hybrid" {
 		t.Errorf("expected hybrid mode, got %s", report.RetrievalMode)
+	}
+	if want := embedenv.HybridEmbedderLabel(); report.Embedder != want {
+		t.Errorf("embedder = %q, want %q", report.Embedder, want)
 	}
 	fixture, err := LoadFixture("fixture.json")
 	if err != nil {
