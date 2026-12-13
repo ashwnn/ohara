@@ -29,6 +29,7 @@ import (
 
 	"github.com/ashwnn/ohara/bench/longmemeval"
 	longmemevaljudge "github.com/ashwnn/ohara/evals/longmemeval"
+	"github.com/ashwnn/ohara/internal/dream"
 )
 
 func main() {
@@ -49,8 +50,23 @@ func main() {
 	protocol := flag.String("protocol", "", "dataset protocol: per-question (default when -dataset is set) or global (legacy pooled haystack)")
 	sample := flag.Int("sample", 0, "per-question: stratified sample of N questions by question_type (0 = all)")
 	seed := flag.Int64("seed", longmemeval.DefaultSampleSeed, "per-question: sampling seed")
+	dreamCapture := flag.String("dream-capture", "", "capture offline dreaming incrementally to JSONL")
+	dreamReplay := flag.String("dream-replay", "", "replay a dream JSONL log without an LLM")
+	dreamURL := flag.String("dream-url", "http://localhost:8091/v1", "OpenAI-compatible local model base URL")
+	dreamModel := flag.String("dream-model", "E:/models/gguf/Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "local model name")
+	dreamOps := flag.String("dream-ops", "cues,facts,supersede", "comma-separated dream operations")
+	dreamConcurrency := flag.Int("dream-concurrency", 2, "concurrent dream requests")
+	dreamApply := flag.Bool("dream-apply-supersession", false, "apply supersession proposals")
 	flag.Parse()
 
+	if *dreamCapture != "" && *dreamReplay != "" {
+		fmt.Fprintln(os.Stderr, "-dream-capture and -dream-replay are mutually exclusive")
+		os.Exit(2)
+	}
+	dreamEnabled := *dreamCapture != "" || *dreamReplay != ""
+	if dreamEnabled && strings.TrimSpace(*datasetPath) == "" {
+		*datasetPath = longmemeval.DefaultEvalsDatasetPath
+	}
 	resolvedProtocol, err := resolveProtocol(*protocol, strings.TrimSpace(*datasetPath))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -61,7 +77,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "-sweep, -judge and -ollama-judge are not supported with -protocol per-question (retrieval-only)")
 			os.Exit(2)
 		}
-		os.Exit(runPerQuestion(longmemeval.RunOptions{
+		opts := longmemeval.RunOptions{
 			DatasetPath:    strings.TrimSpace(*datasetPath),
 			K:              *k,
 			Mode:           strings.TrimSpace(*mode),
@@ -70,7 +86,35 @@ func main() {
 			Protocol:       resolvedProtocol,
 			Sample:         *sample,
 			Seed:           *seed,
-		}, *jsonOut))
+		}
+		if dreamEnabled {
+			var ops []string
+			for _, op := range strings.Split(*dreamOps, ",") {
+				if op = strings.TrimSpace(op); op != "" {
+					ops = append(ops, op)
+				}
+			}
+			path := *dreamReplay
+			if *dreamCapture != "" {
+				path = *dreamCapture
+			}
+			log, err := longmemeval.OpenDreamLog(path, *dreamCapture != "", dream.Options{
+				BaseURL: *dreamURL, Model: *dreamModel, Ops: ops, Concurrency: *dreamConcurrency, ApplySupersession: *dreamApply,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dream log: %v\n", err)
+				os.Exit(1)
+			}
+			opts.PreRetrieval = log.Hook
+			if opts.Workers == 0 {
+				opts.Workers = 1
+			}
+		}
+		os.Exit(runPerQuestion(opts, *jsonOut))
+	}
+	if dreamEnabled {
+		fmt.Fprintln(os.Stderr, "dream capture and replay require the per-question protocol")
+		os.Exit(2)
 	}
 	if *sample > 0 {
 		fmt.Fprintln(os.Stderr, "-sample requires -protocol per-question")

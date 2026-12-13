@@ -234,21 +234,31 @@ func SelectQuestions(records []LongMemEvalArrayRecord, sample int, seed int64, l
 	return selected
 }
 
-// memorySession maps a retrieved memory to the haystack session it should be
-// credited to when scoring. Today every memory is a seeded session, so this is
-// its SessionID. Derived memories (e.g. facts produced by an offline
-// enrichment pass) must be credited to their source session; redirect here.
-func memorySession(item store.MemoryItem) string {
-	return item.SessionID
+// memorySession maps a retrieved memory to its source haystack session.
+func memorySession(s *store.Store, item store.MemoryItem) (string, error) {
+	if item.DerivedFrom != nil {
+		if s == nil {
+			return "", fmt.Errorf("source store required for derived memory %d", item.ID)
+		}
+		source, err := s.PeekMemory(*item.DerivedFrom)
+		if err != nil {
+			return "", err
+		}
+		return source.SessionID, nil
+	}
+	return item.SessionID, nil
 }
 
 // rankSessions converts ranked memories into a deduplicated, ranked list of
 // session IDs (first occurrence wins), truncated to depth.
-func rankSessions(items []store.MemoryItem, depth int) []string {
+func rankSessions(s *store.Store, items []store.MemoryItem, depth int) ([]string, error) {
 	out := make([]string, 0, minInt(len(items), depth))
 	seen := map[string]bool{}
 	for _, item := range items {
-		sid := memorySession(item)
+		sid, err := memorySession(s, item)
+		if err != nil {
+			return nil, err
+		}
 		if sid == "" || seen[sid] {
 			continue
 		}
@@ -258,7 +268,7 @@ func rankSessions(items []store.MemoryItem, depth int) []string {
 			break
 		}
 	}
-	return out
+	return out, nil
 }
 
 // sessionScore holds the per-question session-level scores.
@@ -558,7 +568,7 @@ func evaluatePerQuestion(ctx context.Context, rec LongMemEvalArrayRecord, mode s
 
 	if hook != nil {
 		hookStart := time.Now()
-		err := hook(ctx, s, ids)
+		err := hook(context.WithValue(ctx, questionContextKey{}, rec.QuestionID), s, ids)
 		c.HookMs = msSince(hookStart)
 		if err != nil {
 			c.Error = "pre-retrieval hook: " + err.Error()
@@ -573,7 +583,11 @@ func evaluatePerQuestion(ctx context.Context, rec LongMemEvalArrayRecord, mode s
 		c.Error = "search: " + err.Error()
 		return c
 	}
-	c.RetrievedSessionIDs = rankSessions(items, depth)
+	c.RetrievedSessionIDs, err = rankSessions(s, items, depth)
+	if err != nil {
+		c.Error = "source session: " + err.Error()
+		return c
+	}
 	if !c.Abstention {
 		sc := scoreSessions(c.RetrievedSessionIDs, c.AnswerSessionIDs)
 		c.FirstRelevantRank = sc.firstRank

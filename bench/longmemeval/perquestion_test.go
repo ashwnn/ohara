@@ -443,13 +443,13 @@ func TestRankSessionsUsesMemorySessionAndDedupes(t *testing.T) {
 		{ID: 4, SessionID: "s2"},
 		{ID: 5, SessionID: "s3"},
 	}
-	if got := rankSessions(items, 10); !reflect.DeepEqual(got, []string{"s1", "s2", "s3"}) {
-		t.Fatalf("ranked = %v", got)
+	if got, err := rankSessions(nil, items, 10); err != nil || !reflect.DeepEqual(got, []string{"s1", "s2", "s3"}) {
+		t.Fatalf("ranked = %v err=%v", got, err)
 	}
-	if got := rankSessions(items, 2); !reflect.DeepEqual(got, []string{"s1", "s2"}) {
-		t.Fatalf("depth-truncated = %v", got)
+	if got, err := rankSessions(nil, items, 2); err != nil || !reflect.DeepEqual(got, []string{"s1", "s2"}) {
+		t.Fatalf("depth-truncated = %v err=%v", got, err)
 	}
-	if memorySession(store.MemoryItem{SessionID: "abc"}) != "abc" {
+	if got, err := memorySession(nil, store.MemoryItem{SessionID: "abc"}); err != nil || got != "abc" {
 		t.Fatal("memorySession should map to SessionID")
 	}
 }
