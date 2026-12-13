@@ -692,3 +692,13 @@ func latencyOf(xs []float64) LatencyMetrics {
 		MeanMs: sumFloat(sorted) / float64(len(sorted)),
 	}
 }
+
+// SortedSessionMetricKeys returns question types in alphabetical order.
+func SortedSessionMetricKeys(input map[string]SessionMetrics) []string {
+	keys := make([]string, 0, len(input))
+	for k := range input {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
