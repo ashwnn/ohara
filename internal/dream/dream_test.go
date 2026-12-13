@@ -293,6 +293,11 @@ func TestRunSupersede(t *testing.T) {
 			if len(report.Proposals) != tc.proposed {
 				t.Fatalf("proposals=%+v, want %d", report.Proposals, tc.proposed)
 			}
+			for _, id := range []int64{old, current} {
+				if got := report.OperationResults[id]["supersede"]; got != OperationSucceeded {
+					t.Errorf("memory %d supersede outcome=%q, want %q", id, got, OperationSucceeded)
+				}
+			}
 			if tc.proposed != 0 {
 				proposal := report.Proposals[0]
 				if proposal.OlderID != old || proposal.NewerID != current || proposal.Relation != "supersedes" ||
@@ -425,6 +430,97 @@ func TestMalformedJSONRepair(t *testing.T) {
 	if err != nil || report.CuesWritten != 1 || report.Errors != 0 || calls.Load() != 2 ||
 		report.PromptTokens != 22 || report.CompletionTokens != 12 {
 		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+}
+
+func TestReportOperationResultsDistinguishOutcomes(t *testing.T) {
+	s := testStore(t)
+	short := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDiscovery, Title: "Short note", Body: "A short note."})
+	long := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDiscovery, Title: "Long transcript",
+		Body: strings.Repeat("Repository stores SQL queries. ", 130)})
+	failed := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDiscovery, Title: "Bad cue", Body: "bad cue transcript"})
+	server, _ := fakeLLM(t, func(prompt string) string {
+		switch {
+		case strings.Contains(prompt, "Extract up to"):
+			return `{"facts":[{"text":"Repository stores SQL queries.","keywords":["database"]}]}`
+		case strings.Contains(prompt, "bad cue"):
+			return `{`
+		default:
+			return `{"questions":["where is SQL","where are queries","which package owns storage","how is persistence organized"],"keywords":["database"]}`
+		}
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model",
+		Ops: []string{"cues", "facts", "supersede"}})
+	if err != nil || report.Processed != 4 || report.Errors != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	assertOutcome := func(id int64, op string, want OperationStatus) {
+		t.Helper()
+		if got := report.OperationResults[id][op]; got != want {
+			t.Errorf("memory %d %s outcome=%q, want %q (all outcomes: %+v)", id, op, got, want, report.OperationResults)
+		}
+	}
+	for _, id := range []int64{short, long, failed} {
+		assertOutcome(id, "supersede", OperationSkipped)
+	}
+	assertOutcome(short, "cues", OperationSucceeded)
+	assertOutcome(short, "facts", OperationSkipped)
+	assertOutcome(long, "cues", OperationSucceeded)
+	assertOutcome(long, "facts", OperationSucceeded)
+	assertOutcome(failed, "cues", OperationFailed)
+	assertOutcome(failed, "facts", OperationSkipped)
+	var status string
+	if err := s.QueryRow(`SELECT status FROM memory_jobs WHERE memory_id = ? AND job_type = 'dream_cues'`, failed).Scan(&status); err != nil || status != "retry" {
+		t.Errorf("failed cues job status=%q err=%v, want retry", status, err)
+	}
+	if err := s.QueryRow(`SELECT status FROM memory_jobs WHERE memory_id = ? AND job_type = 'dream_facts'`, long).Scan(&status); err != nil || status != "done" {
+		t.Errorf("successful facts job status=%q err=%v, want done", status, err)
+	}
+	var skippedJobs int
+	if err := s.QueryRow(`SELECT COUNT(*) FROM memory_jobs WHERE memory_id = ? AND job_type IN ('dream_facts', 'dream_supersede')`, short).Scan(&skippedJobs); err != nil || skippedJobs != 0 {
+		t.Errorf("inapplicable facts/supersede jobs=%d err=%v, want no rows", skippedJobs, err)
+	}
+}
+
+func TestReportOperationResultsAreExactBeyondErrorCap(t *testing.T) {
+	s := testStore(t)
+	ids := make([]int64, 0, 23)
+	for i := range 23 {
+		ids = append(ids, addMemory(t, s, store.AddMemoryParams{Title: fmt.Sprintf("Note %d", i), Body: "Storage note."}))
+	}
+	server, _ := fakeLLM(t, func(string) string { return `{` })
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model",
+		Ops: []string{"cues"}, Concurrency: 4})
+	if err != nil || report.Errors != 23 || len(report.ErrorDetails) != 20 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	if len(report.OperationResults) != len(ids) {
+		t.Fatalf("operation result memories=%d, want %d", len(report.OperationResults), len(ids))
+	}
+	for _, id := range ids {
+		if got := report.OperationResults[id]["cues"]; got != OperationFailed {
+			t.Errorf("memory %d cues outcome=%q, want %q", id, got, OperationFailed)
+		}
+	}
+}
+
+func TestReportOperationResultsMarkLimitedWorkPending(t *testing.T) {
+	s := testStore(t)
+	first := addMemory(t, s, store.AddMemoryParams{Title: "First", Body: "Storage note."})
+	second := addMemory(t, s, store.AddMemoryParams{Title: "Second", Body: "Storage note."})
+	server, _ := fakeLLM(t, func(string) string {
+		return `{"questions":["where is SQL","where are queries","which package owns storage","how is persistence organized"],"keywords":["database"]}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model",
+		Ops: []string{"cues"}, Limit: 1})
+	if err != nil || report.Processed != 1 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	if got := report.OperationResults[first]["cues"]; got != OperationSucceeded {
+		t.Errorf("first outcome=%q, want %q", got, OperationSucceeded)
+	}
+	if got := report.OperationResults[second]["cues"]; got != OperationPending {
+		t.Errorf("second outcome=%q, want %q", got, OperationPending)
 	}
 }
 

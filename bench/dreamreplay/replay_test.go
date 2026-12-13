@@ -99,6 +99,15 @@ func TestCaptureApplyRoundTrip(t *testing.T) {
 		snap.Supersessions[0].Confidence != .93 || len(snap.Report.Proposals) != 0 {
 		t.Fatalf("snapshot=%+v err=%v", snap, err)
 	}
+	if got := snap.Report.OperationResults[old]["facts"]; got != dream.OperationSucceeded {
+		t.Fatalf("old facts outcome=%q, want %q", got, dream.OperationSucceeded)
+	}
+	if got := snap.Report.OperationResults[newer]["facts"]; got != dream.OperationSkipped {
+		t.Fatalf("new facts outcome=%q, want %q", got, dream.OperationSkipped)
+	}
+	if got := snap.Report.OperationResults[newer]["supersede"]; got != dream.OperationSucceeded {
+		t.Fatalf("new supersede outcome=%q, want %q", got, dream.OperationSucceeded)
+	}
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	if err := WriteFile(path, snap); err != nil {
 		t.Fatal(err)

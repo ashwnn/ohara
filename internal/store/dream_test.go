@@ -587,6 +587,60 @@ func TestDreamFactIndexUpgrade(t *testing.T) {
 	}
 }
 
+func TestListDreamSourceIDsFiltersProjectAndInactiveSources(t *testing.T) {
+	s := dreamTestStore(t)
+	keep, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Keep", Body: "Active source."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.AddMemory(AddMemoryParams{ProjectID: "other", Kind: MemoryKindPattern, Title: "Other", Body: "Other project source."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Expired", Body: "Expired source."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Archived", Body: "Archived source."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Replaced", Body: "Replaced source."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(`UPDATE memory_items SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?`, expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(`UPDATE memory_items SET status = 'archived' WHERE id = ?`, archived); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(`UPDATE memory_items SET superseded_by = ? WHERE id = ?`, keep, replaced); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.ListDreamSourceIDs("ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != keep {
+		t.Fatalf("ledger source ids=%v, want only %d", ids, keep)
+	}
+	ids, err = s.ListDreamSourceIDs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("all source ids=%v, want two active sources", ids)
+	}
+	seen := map[int64]bool{}
+	for _, id := range ids {
+		seen[id] = true
+	}
+	if !seen[keep] || !seen[other] {
+		t.Fatalf("all source ids=%v, want %d and %d", ids, keep, other)
+	}
+}
+
 func TestDreamJobsAreExplicitAndRetryable(t *testing.T) {
 	s := dreamTestStore(t)
 	id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Queue", Body: "Queued note."})

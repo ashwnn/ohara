@@ -75,6 +75,37 @@ func (s *Store) SetDreamKeys(id int64, keys string, version int) error {
 	return nil
 }
 
+// ListDreamSourceIDs returns active memory IDs visible to dreaming before
+// operation-specific eligibility and progress filters are applied.
+func (s *Store) ListDreamSourceIDs(project string) ([]int64, error) {
+	query := `SELECT m.id FROM memory_items m
+		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m")
+	args := []any{"now", "now", "now", "now"}
+	if project != "" {
+		project, _ = NormalizeProject(project)
+		query += ` AND m.project_id = ?`
+		args = append(args, project)
+	}
+	query += ` ORDER BY m.id ASC`
+	rows, err := s.queryItHook(s.db, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list dream sources: %w", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan dream source: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read dream sources: %w", err)
+	}
+	return ids, nil
+}
+
 // ListDreamMemories returns active memories whose op or source has changed.
 func (s *Store) ListDreamMemories(op, project string, version, limit int) ([]MemoryItem, error) {
 	if op != "cues" && op != "facts" && op != "supersede" && op != "supersede_apply" {

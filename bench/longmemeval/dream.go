@@ -19,6 +19,9 @@ import (
 
 type questionContextKey struct{}
 
+// dreamLogRecord stores one question's capture. Sessions contains only
+// sessions whose configured operations all completed (or were inapplicable);
+// Snapshot may still contain partial output for incomplete sessions.
 type dreamLogRecord struct {
 	Type       string                `json:"type"`
 	QuestionID string                `json:"question_id,omitempty"`
@@ -35,7 +38,9 @@ type dreamLogOptions struct {
 	ApplySupersession bool           `json:"apply_supersession"`
 }
 
-// DreamLog stores completed session captures as durable per-question JSONL records.
+// DreamLog stores durable per-question JSONL records. Each record lists fully
+// captured sessions and may also contain successful per-operation output for
+// sessions that still need a later retry.
 type DreamLog struct {
 	mu       sync.Mutex
 	path     string
@@ -155,6 +160,50 @@ func filterDreamSnapshot(snap *dreamreplay.Snapshot, present map[string]int64) *
 	return &out
 }
 
+func dreamSessionCaptured(report *dream.Report, memoryID int64, ops []string) bool {
+	for _, op := range ops {
+		if !report.OperationComplete(memoryID, op) {
+			return false
+		}
+	}
+	return true
+}
+
+// filterCapturedDreamSnapshot keeps only newly captured entries whose owning
+// operation completed exactly. Supersessions are relational, so both endpoint
+// operations must be complete before the relationship is durable in the log.
+func filterCapturedDreamSnapshot(snap *dreamreplay.Snapshot, newKeys map[string]bool, present map[string]int64) {
+	cues := make([]dreamreplay.CueEntry, 0, len(snap.Cues))
+	for _, cue := range snap.Cues {
+		id, ok := present[cue.SourceKey]
+		if ok && newKeys[cue.SourceKey] && snap.Report.OperationComplete(id, "cues") {
+			cues = append(cues, cue)
+		}
+	}
+	snap.Cues = cues
+	facts := make([]dreamreplay.FactEntry, 0, len(snap.Facts))
+	for _, fact := range snap.Facts {
+		id, ok := present[fact.SourceKey]
+		if ok && newKeys[fact.SourceKey] && snap.Report.OperationComplete(id, "facts") {
+			facts = append(facts, fact)
+		}
+	}
+	snap.Facts = facts
+	supersessions := make([]dreamreplay.SupersessionEntry, 0, len(snap.Supersessions))
+	for _, p := range snap.Supersessions {
+		if !newKeys[p.OlderKey] && !newKeys[p.NewerKey] {
+			continue
+		}
+		olderID, olderOK := present[p.OlderKey]
+		newerID, newerOK := present[p.NewerKey]
+		if olderOK && newerOK && snap.Report.OperationComplete(olderID, "supersede") &&
+			snap.Report.OperationComplete(newerID, "supersede") {
+			supersessions = append(supersessions, p)
+		}
+	}
+	snap.Supersessions = supersessions
+}
+
 // Hook replays known sessions, captures new sessions once, and indexes derived facts.
 func (log *DreamLog) Hook(ctx context.Context, s *store.Store, ids []int64) error {
 	log.mu.Lock()
@@ -234,20 +283,7 @@ func (log *DreamLog) Hook(ctx context.Context, s *store.Store, ids []int64) erro
 		if err != nil {
 			return err
 		}
-		cues := snap.Cues[:0]
-		for _, cue := range snap.Cues {
-			if newKeys[cue.SourceKey] {
-				cues = append(cues, cue)
-			}
-		}
-		snap.Cues = cues
-		facts := snap.Facts[:0]
-		for _, fact := range snap.Facts {
-			if newKeys[fact.SourceKey] {
-				facts = append(facts, fact)
-			}
-		}
-		snap.Facts = facts
+		filterCapturedDreamSnapshot(snap, newKeys, present)
 		if s.ResolvedRetrievalMode() == "hybrid" && len(snap.Facts) > 0 {
 			rows, err := s.Query(`SELECT id FROM memory_items WHERE derived_from IS NOT NULL ORDER BY id`)
 			if err != nil {
@@ -280,26 +316,11 @@ func (log *DreamLog) Hook(ctx context.Context, s *store.Store, ids []int64) erro
 			}
 		}
 	}
-	failed := map[string]bool{}
-	if snap.Report.Errors > len(snap.Report.ErrorDetails) {
-		for key := range newKeys {
-			failed[key] = true
-		}
-	} else {
-		for _, detail := range snap.Report.ErrorDetails {
-			if key, ok := keys[detail.MemoryID]; ok && newKeys[key] {
-				failed[key] = true
-			} else {
-				for key := range newKeys {
-					failed[key] = true
-				}
-			}
-		}
-	}
+	ops := dreamOps(log.opts)
 	var sessions []string
 	for _, id := range ids {
 		key := keys[id]
-		if newKeys[key] && !failed[key] {
+		if newKeys[key] && dreamSessionCaptured(&snap.Report, id, ops) {
 			sessions = append(sessions, key)
 			delete(newKeys, key)
 		}
