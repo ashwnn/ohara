@@ -59,7 +59,6 @@ type CaseFixture struct {
 	ExpectedKeys  []string `json:"expected_keys"`
 	ForbiddenKeys []string `json:"forbidden_keys"`
 	MinHits       int      `json:"min_hits"`
-	MaxTopScore   float64  `json:"max_top_score"`
 }
 
 type ThresholdsFixture struct {
@@ -129,6 +128,7 @@ type Metrics struct {
 	GraphContextAccuracy float64
 	PackBudgetCompliance float64
 	AbstentionFalsePos   float64
+	SearchNonEmptyOnAbstention float64 `json:"search_nonempty_on_abstention"`
 }
 
 type LatencyMetrics struct {
@@ -202,6 +202,8 @@ type caseAgg struct {
 	packPass          int
 	abstentionCases   int
 	abstentionFP      int
+	abstentionSearchNonEmpty int
+	abstentionErrors         int
 }
 
 type FixtureAudit struct {
@@ -415,7 +417,11 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		report.Thresholds.LatencyMaxMsMax = math.MaxFloat64
 	}
 	if opts.Enforce {
-		if err := enforceThresholds(report); err != nil {
+		err := enforceThresholds(report)
+		if global.abstentionErrors > 0 {
+			err = errors.Join(err, fmt.Errorf("abstention case errors: %d", global.abstentionErrors))
+		}
+		if err != nil {
 			return report, err
 		}
 	}
@@ -626,8 +632,14 @@ func runCase(s *store.Store, keyToID map[string]int64, c CaseFixture, defaultK i
 }
 
 func runSearchCase(s *store.Store, keyToID map[string]int64, c CaseFixture, k int, agg *caseAgg) (bool, Failure, *caseAgg, string, []int64) {
+	if c.Type == "search_abstain" {
+		agg.abstentionCases++
+	}
 	results, err := s.SearchMemories(c.Query, c.Project, "", c.Kind, c.Domain, store.MemoryStatusActive, k, "")
 	if err != nil {
+		if c.Type == "search_abstain" {
+			agg.abstentionErrors++
+		}
 		return false, Failure{CaseID: c.ID, Category: c.Category, QueryOrPath: c.Query, Reason: err.Error(), Severity: 1.0}, agg, "error", nil
 	}
 
@@ -645,35 +657,39 @@ func runSearchCase(s *store.Store, keyToID map[string]int64, c CaseFixture, k in
 		minHits = 1
 	}
 	if c.Type == "search_abstain" {
-		agg.abstentionCases++
+		if len(results) > 0 {
+			agg.abstentionSearchNonEmpty++
+		}
+		passed = len(c.ExpectedKeys) == 0 && len(expectedIDs) == 0 && relevantInTopK == 0
 		falsePositive := false
-		passed = len(expectedIDs) == 0 && relevantInTopK == 0
-		if passed && c.MaxTopScore > 0 && len(results) > 0 && results[0].RelevanceScore > c.MaxTopScore {
-			passed = false
-			falsePositive = true
-			reason = fmt.Sprintf("abstention score too high: %.4f > %.4f", results[0].RelevanceScore, c.MaxTopScore)
+		caseError := !passed
+		var reasons []string
+		if !passed {
+			reasons = append(reasons, "abstention case has expected memories")
 		}
-		if passed && len(forbiddenIDs) > 0 {
-			for _, id := range top {
-				if containsInt64(forbiddenIDs, id) {
-					passed = false
-					falsePositive = true
-					reason = "abstention returned forbidden memory"
-					break
-				}
-			}
-		}
-		if !falsePositive && len(results) > 0 {
-			if c.MaxTopScore <= 0 || results[0].RelevanceScore > c.MaxTopScore {
+		for _, id := range top {
+			if containsInt64(forbiddenIDs, id) {
 				falsePositive = true
+				reasons = append(reasons, "abstention returned forbidden memory")
+				break
 			}
+		}
+		pack, err := s.BuildPack(store.PackParams{ProjectID: c.Project, Task: c.Query, BudgetTokens: 400})
+		if err != nil {
+			caseError = true
+			reasons = append(reasons, fmt.Sprintf("abstention pack: %v", err))
+		} else if len(pack.MemoryItems) > 0 {
+			falsePositive = true
+			reasons = append(reasons, fmt.Sprintf("abstention pack selected memories %v", topIDs(pack.MemoryItems, 0)))
 		}
 		if falsePositive {
 			agg.abstentionFP++
 		}
-		if !passed && reason == "" {
-			reason = "abstention case retrieved relevant/forbidden memory"
+		if caseError {
+			agg.abstentionErrors++
 		}
+		passed = len(reasons) == 0
+		reason = strings.Join(reasons, "; ")
 	} else {
 		agg.count++
 		if firstRank == 1 {
@@ -1002,6 +1018,7 @@ func aggToMetrics(agg *caseAgg) Metrics {
 	}
 	if agg.abstentionCases > 0 {
 		m.AbstentionFalsePos = float64(agg.abstentionFP) / float64(agg.abstentionCases)
+		m.SearchNonEmptyOnAbstention = float64(agg.abstentionSearchNonEmpty) / float64(agg.abstentionCases)
 	}
 	return m
 }
@@ -1024,6 +1041,8 @@ func mergeAgg(dst, src *caseAgg) {
 	dst.packPass += src.packPass
 	dst.abstentionCases += src.abstentionCases
 	dst.abstentionFP += src.abstentionFP
+	dst.abstentionSearchNonEmpty += src.abstentionSearchNonEmpty
+	dst.abstentionErrors += src.abstentionErrors
 }
 
 func computeLatencyMetrics(results []CaseResult) LatencyMetrics {

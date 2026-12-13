@@ -28,21 +28,23 @@ func main() {
 		results := retrieval.RunSweep(baseOpts, nil)
 		fmt.Println("Ohara retrieval benchmark — sweep results")
 		fmt.Println()
-		fmt.Printf("%-24s %-10s %-10s %-10s %-10s %-10s %-10s %-10s\n",
-			"Mode", "Recall@1", "Recall@3", "MRR", "nDCG@5", "P95(ms)", "Passed", "Total")
-		fmt.Println(strings.Repeat("-", 110))
+		fmt.Printf("%-24s %-10s %-10s %-10s %-10s %-10s %-10s %-15s %-10s %-10s\n",
+			"Mode", "Recall@1", "Recall@3", "MRR", "nDCG@5", "P95(ms)", "AbstFP", "SearchNonempty", "Passed", "Total")
+		fmt.Println(strings.Repeat("-", 138))
 		for _, r := range results {
 			errTag := ""
 			if r.Error != "" {
 				errTag = " ERROR"
 			}
-			fmt.Printf("%-24s %-10.3f %-10.3f %-10.3f %-10.3f %-10.1f %-10d %-10d%s\n",
+			fmt.Printf("%-24s %-10.3f %-10.3f %-10.3f %-10.3f %-10.1f %-10.3f %-15.3f %-10d %-10d%s\n",
 				r.Name,
 				r.Report.Metrics.RecallAt1,
 				r.Report.Metrics.RecallAt3,
 				r.Report.Metrics.MRR,
 				r.Report.Metrics.NDCGAt5,
 				r.Report.Latency.P95Ms,
+				r.Report.Metrics.AbstentionFalsePos,
+				r.Report.Metrics.SearchNonEmptyOnAbstention,
 				r.Report.PassedCases,
 				r.Report.TotalCases,
 				errTag,
@@ -104,6 +106,7 @@ func main() {
 	fmt.Printf("Graph-context accuracy: %.3f\n", report.Metrics.GraphContextAccuracy)
 	fmt.Printf("Pack budget compliance: %.3f\n", report.Metrics.PackBudgetCompliance)
 	fmt.Printf("Abstention false-positive rate: %.3f\n", report.Metrics.AbstentionFalsePos)
+	fmt.Printf("Nonempty search on abstention: %.3f\n", report.Metrics.SearchNonEmptyOnAbstention)
 	fmt.Println()
 	fmt.Println("Latency (per-case):")
 	fmt.Printf("- p50: %.1fms\n", report.Latency.P50Ms)

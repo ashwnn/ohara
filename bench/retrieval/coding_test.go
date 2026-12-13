@@ -115,7 +115,7 @@ func seedCoding(t *testing.T, mode string) codingFixture {
 	queue := decision("Receipt queue retention", "Drop messages after delivery confirmation and move persistent failures to the quarantine queue.")
 	retry := add(store.AddMemoryParams{Kind: store.MemoryKindBugfix, Title: "Webhook retry jitter", Body: "Randomize the delay after a delivery failure to prevent synchronized bursts across workers."})
 	key := add(store.AddMemoryParams{Kind: store.MemoryKindPattern, Title: "Webhook retry deduplication", Body: "Reuse the original delivery identifier across attempts so consumers can ignore duplicate events."})
-	decision("Webhook signature verification", "Check the signature over the raw request body before parsing a callback.")
+	signature := decision("Webhook signature verification", "Check the signature over the raw request body before parsing a callback.")
 	decision("Billing dashboard colors", "Use a neutral palette for the billing overview and reserve amber for pending payments.")
 	decision("Storage metrics", "Record the number of open connections on every pool checkout.")
 	var noise []store.BulkSeedMemoryParams
@@ -183,6 +183,11 @@ func seedCoding(t *testing.T, mode string) codingFixture {
 			{"fix webhook retry jitter", "", []int64{retry}},
 			{"reuse delivery identifier across attempts", "", []int64{key}},
 			{"prevent synchronized bursts across workers", "", []int64{retry}},
+		}},
+		{"multi-aspect", []codingQuery{
+			{"randomize webhook retry delay and check callback signature", "", []int64{retry, signature}},
+			{"drop delivered receipt messages and abort slow schema migration", "", []int64{queue, lock}},
+			{"keep SQL in the repository package and publish invoice events after commit", "", []int64{boundary, events}},
 		}},
 		{"abstention", []codingQuery{
 			{"resize avatar thumbnails", "", nil},
