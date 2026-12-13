@@ -28,18 +28,47 @@ type Options struct {
 }
 
 type Report struct {
-	Processed             int                    `json:"processed"`
-	CuesWritten           int                    `json:"cues_written"`
-	FactsCreated          int                    `json:"facts_created"`
-	FactsRejected         int                    `json:"facts_rejected"`
-	SupersessionsProposed int                    `json:"supersessions_proposed"`
-	SupersessionsApplied  int                    `json:"supersessions_applied"`
-	Errors                int                    `json:"errors"`
-	PromptTokens          int                    `json:"prompt_tokens"`
-	CompletionTokens      int                    `json:"completion_tokens"`
-	Wall                  time.Duration          `json:"wall"`
-	ErrorDetails          []OperationError       `json:"error_details,omitempty"`
-	Proposals             []SupersessionProposal `json:"proposals,omitempty"`
+	Processed             int           `json:"processed"`
+	CuesWritten           int           `json:"cues_written"`
+	FactsCreated          int           `json:"facts_created"`
+	FactsRejected         int           `json:"facts_rejected"`
+	SupersessionsProposed int           `json:"supersessions_proposed"`
+	SupersessionsApplied  int           `json:"supersessions_applied"`
+	Errors                int           `json:"errors"`
+	PromptTokens          int           `json:"prompt_tokens"`
+	CompletionTokens      int           `json:"completion_tokens"`
+	Wall                  time.Duration `json:"wall"`
+	// OperationResults is keyed by memory ID, then logical operation
+	// ("cues", "facts" or "supersede"), and is not bounded like ErrorDetails.
+	OperationResults map[int64]map[string]OperationStatus `json:"operation_results,omitempty"`
+	ErrorDetails     []OperationError                     `json:"error_details,omitempty"`
+	Proposals        []SupersessionProposal               `json:"proposals,omitempty"`
+}
+
+// OperationStatus is the exact final disposition of one memory for one dream
+// operation in a run. Unlike ErrorDetails, OperationResults is not capped.
+// OperationSkipped means the memory required no work for the operation in this
+// run, either because it was already current or because the operation's input
+// policy does not apply to it. OperationPending means the memory still requires
+// work (for example because of a limit or cancellation).
+type OperationStatus string
+
+const (
+	OperationPending   OperationStatus = "pending"
+	OperationSucceeded OperationStatus = "succeeded"
+	OperationFailed    OperationStatus = "failed"
+	OperationSkipped   OperationStatus = "skipped"
+)
+
+// OperationComplete reports whether an operation has no work outstanding for
+// a memory. Succeeded and skipped outcomes are complete; missing, pending and
+// failed outcomes are incomplete.
+func (r *Report) OperationComplete(memoryID int64, op string) bool {
+	if r == nil {
+		return false
+	}
+	status, ok := r.OperationResults[memoryID][op]
+	return ok && (status == OperationSucceeded || status == OperationSkipped)
 }
 
 type SupersessionProposal struct {
@@ -79,7 +108,10 @@ type runner struct {
 
 type taskResult struct {
 	Report
-	err error
+	err      error
+	memoryID int64
+	op       string
+	outcome  OperationStatus
 }
 
 // Run executes only explicitly requested offline operations.
@@ -140,6 +172,18 @@ func Run(ctx context.Context, s *store.Store, opts Options) (*Report, error) {
 	return report, errors.Join(err, recordErr)
 }
 
+func setOperationResult(report *Report, memoryID int64, op string, status OperationStatus) {
+	if report.OperationResults == nil {
+		report.OperationResults = map[int64]map[string]OperationStatus{}
+	}
+	ops := report.OperationResults[memoryID]
+	if ops == nil {
+		ops = map[string]OperationStatus{}
+		report.OperationResults[memoryID] = ops
+	}
+	ops[op] = status
+}
+
 func (r *runner) runOperation(ctx context.Context, op string, report *Report) error {
 	version := cuesVersion
 	stateOp := op
@@ -156,17 +200,38 @@ func (r *runner) runOperation(ctx context.Context, op string, report *Report) er
 	if err != nil {
 		return fmt.Errorf("list %s candidates: %w", op, err)
 	}
+	sourceIDs, err := r.store.ListDreamSourceIDs(r.opts.Project)
+	if err != nil {
+		return fmt.Errorf("list %s sources: %w", op, err)
+	}
+	candidates := make(map[int64]bool, len(items))
+	for _, item := range items {
+		candidates[item.ID] = true
+	}
+	for _, id := range sourceIDs {
+		if !candidates[id] {
+			setOperationResult(report, id, op, OperationSkipped)
+		}
+	}
 	if op == "facts" {
 		filtered := items[:0]
 		for _, item := range items {
 			if token.Count(item.Body) > 300 {
 				filtered = append(filtered, item)
+			} else {
+				setOperationResult(report, item.ID, op, OperationSkipped)
 			}
 		}
 		items = filtered
 	}
 	if r.opts.Limit > 0 && len(items) > r.opts.Limit {
+		for _, item := range items[r.opts.Limit:] {
+			setOperationResult(report, item.ID, op, OperationPending)
+		}
 		items = items[:r.opts.Limit]
+	}
+	for _, item := range items {
+		setOperationResult(report, item.ID, op, OperationPending)
 	}
 	if len(items) == 0 {
 		return nil
@@ -196,6 +261,7 @@ send:
 		if err != nil {
 			report.Errors++
 			addErrorDetail(report, item.ID, op, err)
+			setOperationResult(report, item.ID, op, OperationFailed)
 			enqueueErr = fmt.Errorf("enqueue %s job: %w", op, err)
 			break
 		}
@@ -210,6 +276,7 @@ send:
 	wg.Wait()
 	close(results)
 	for result := range results {
+		setOperationResult(report, result.memoryID, result.op, result.outcome)
 		report.Processed += result.Processed
 		report.CuesWritten += result.CuesWritten
 		report.FactsCreated += result.FactsCreated
@@ -232,7 +299,7 @@ send:
 }
 
 func (r *runner) process(ctx context.Context, op, stateOp string, version int, item store.MemoryItem) taskResult {
-	var result taskResult
+	result := taskResult{memoryID: item.ID, op: op, outcome: OperationPending}
 	r.dbMu.Lock()
 	claimed, err := r.store.ClaimDreamJob(item.ID, stateOp)
 	r.dbMu.Unlock()
@@ -240,6 +307,7 @@ func (r *runner) process(ctx context.Context, op, stateOp string, version int, i
 		result.Errors++
 		addErrorDetail(&result.Report, item.ID, op, err)
 		result.err = fmt.Errorf("claim %s job: %w", op, err)
+		result.outcome = OperationFailed
 		return result
 	}
 	if !claimed {
@@ -254,7 +322,9 @@ func (r *runner) process(ctx context.Context, op, stateOp string, version int, i
 	case "supersede":
 		err = r.supersede(ctx, item, &result)
 	}
+	result.outcome = OperationSucceeded
 	if err != nil {
+		result.outcome = OperationFailed
 		if result.Errors == 0 {
 			result.Errors++
 			addErrorDetail(&result.Report, item.ID, op, err)
@@ -264,6 +334,7 @@ func (r *runner) process(ctx context.Context, op, stateOp string, version int, i
 	finishErr := r.store.FinishDreamJob(item.ID, stateOp, version, item.UpdatedAt, err)
 	r.dbMu.Unlock()
 	if finishErr != nil {
+		result.outcome = OperationFailed
 		result.Errors++
 		addErrorDetail(&result.Report, item.ID, op, finishErr)
 		result.err = fmt.Errorf("finish %s job: %w", op, finishErr)
