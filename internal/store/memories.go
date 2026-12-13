@@ -48,6 +48,18 @@ func unreplacedSQL(alias string) string {
 	return "(" + alias + "superseded_by IS NULL OR " + alias + "superseded_by = 0)"
 }
 
+func derivedSourceEligibleSQL(alias string) string {
+	if alias == "" {
+		alias = "memory_items"
+	}
+	return fmt.Sprintf(`(%[1]s.derived_from IS NULL OR EXISTS (
+		SELECT 1 FROM memory_items dream_source
+		WHERE dream_source.id = %[1]s.derived_from AND dream_source.status = 'active'
+		  AND %[2]s AND %[3]s AND %[4]s
+		  AND (dream_source.superseded_at IS NULL OR dream_source.superseded_at = '')
+	))`, alias, notExpiredSQL("dream_source"), unreplacedSQL("dream_source"), validAtSQL("dream_source"))
+}
+
 // memoryAuditAction values for audit_log.action.
 const (
 	auditActionCreate  = "create"
@@ -167,7 +179,9 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 	// Auto-assign expires_at for discovery and postmortem memory kinds.
 	expiresAt := MemoryExpiresAt(p.Kind)
-	if p.ExpiresAt != "" {
+	if p.derivedFrom != nil {
+		expiresAt = p.dreamExpiresAt
+	} else if p.ExpiresAt != "" {
 		expiresAt = &p.ExpiresAt
 	}
 
@@ -184,11 +198,12 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 		res, err := s.execHook(tx,
 			`INSERT INTO memory_items (project_id, actor_id, kind, scope, title, body, tags, source, status, expires_at,
 			 domain, evidence_json, applies_to_json, related_json, session_id, trust_level,
-			 classification, written_by, trigger_condition, utility_weight, consolidated_from, idempotency_key)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 classification, written_by, trigger_condition, utility_weight, consolidated_from, idempotency_key, dream_keys, derived_from)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			projectID, p.ActorID, p.Kind, scope, title, body, tagsJSON, p.Source, MemoryStatusActive, expiresAt,
 			p.Domain, p.EvidenceJSON, p.AppliesToJSON, p.RelatedJSON, p.SessionID, p.TrustLevel,
 			p.Classification, p.WrittenBy, p.TriggerCondition, p.UtilityWeight, p.ConsolidatedFrom, p.IdempotencyKey,
+			stripPrivateTags(redact.Redact(p.dreamKeys)), p.derivedFrom,
 		)
 		if err != nil {
 			return err
@@ -234,18 +249,7 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 // GetMemory retrieves a single memory item by ID.
 func (s *Store) GetMemory(id int64) (*MemoryItem, error) {
-	row := s.db.QueryRow(
-		`SELECT id, created_at, updated_at, project_id, actor_id, kind, scope, title, body, tags,
-		        source, status, superseded_by, expires_at,
-		        domain, evidence_json, applies_to_json, related_json, classification,
-		        access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
-		        ingested_at, written_by,
-		        trigger_condition, utility_weight, consolidated_from,
-		        0 AS relevance_score
-		 FROM memory_items WHERE id = ?`,
-		id,
-	)
-	item, err := s.scanMemoryItem(row)
+	item, err := s.PeekMemory(id)
 	if err != nil {
 		return nil, err
 	}
@@ -255,6 +259,22 @@ func (s *Store) GetMemory(id int64) (*MemoryItem, error) {
 	_ = s.logAccessStats(id)
 
 	return item, nil
+}
+
+// PeekMemory retrieves a memory without recording an access.
+func (s *Store) PeekMemory(id int64) (*MemoryItem, error) {
+	row := s.db.QueryRow(
+		`SELECT id, created_at, updated_at, project_id, actor_id, kind, scope, title, body, tags,
+		        source, status, superseded_by, expires_at,
+		        domain, evidence_json, applies_to_json, related_json, classification,
+		        access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
+		        ingested_at, written_by,
+		        trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		        0 AS relevance_score
+		 FROM memory_items WHERE id = ?`,
+		id,
+	)
+	return s.scanMemoryItem(row)
 }
 
 // logAccessStats updates access_count and last_accessed for a memory item.
@@ -294,7 +314,7 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from,
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?`
@@ -306,6 +326,8 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 		query += " AND " + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("")
 		args = append(args, "now", "now")
 	}
+	query += " AND " + derivedSourceEligibleSQL("")
+	args = append(args, "now", "now")
 
 	if projectID != "" {
 		query += " AND project_id = ?"
@@ -670,6 +692,9 @@ func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filt
 			filters.asof = "now"
 		}
 	}
+	sqlQ += " AND " + derivedSourceEligibleSQL("mi")
+	sourceAsOf := firstNonEmpty(filters.asof, "now")
+	args = append(args, sourceAsOf, sourceAsOf)
 
 	if projectID != "" {
 		sqlQ += " AND mi.project_id = ?"
@@ -732,7 +757,11 @@ func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filt
 //   - ingested_asof:<ISO_timestamp> — filter ingested_at <= ts
 //   - session:<session_id> — filter session_id = X
 func (s *Store) SearchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy string) ([]MemoryItem, error) {
-	return s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "")
+	items, err := s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "")
+	for i := range items {
+		items[i].DreamKeys = ""
+	}
+	return items, err
 }
 
 func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string) ([]MemoryItem, error) {
@@ -771,7 +800,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		       mi.domain, mi.evidence_json, mi.applies_to_json, mi.related_json, mi.classification,
 		       mi.access_count, mi.last_accessed, mi.valid_from, mi.valid_to, mi.superseded_at, mi.session_id, mi.trust_level,
 		       mi.ingested_at, mi.written_by,
-		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from,
+		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from, mi.dream_keys, mi.derived_from,
 		       (1.0 - fts.rank)
 		       * CASE mi.kind
 				WHEN 'decision' THEN 1.5
@@ -863,7 +892,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 				fallbackTexts := make([]string, nCandidates)
 				termDF := make(map[string]int, len(fallbackTerms))
 				for i, item := range fallbackItems {
-					fallbackTexts[i] = strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " "))
+					fallbackTexts[i] = strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.DreamKeys)
 					for _, term := range fallbackTerms {
 						if strings.Contains(fallbackTexts[i], term) {
 							termDF[term]++
@@ -1023,7 +1052,7 @@ func queryTerms(raw string) map[string][]string {
 func matchingTerms(item MemoryItem, terms map[string][]string) int {
 	hits := 0
 	words := map[string]bool{}
-	for _, word := range taskWords(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.TriggerCondition) {
+	for _, word := range taskWords(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.TriggerCondition + " " + item.DreamKeys) {
 		words[word] = true
 	}
 	for _, variants := range terms {
@@ -1080,7 +1109,7 @@ func fallbackTermOverlap(item MemoryItem, terms []string) int {
 	if len(terms) == 0 {
 		return 0
 	}
-	text := strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " "))
+	text := strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.DreamKeys)
 	hits := 0
 	for _, term := range terms {
 		if strings.Contains(text, term) {
@@ -1121,7 +1150,7 @@ func (s *Store) getMemoryTx(tx *sql.Tx, id int64) (*MemoryItem, error) {
 		        domain, evidence_json, applies_to_json, related_json, classification,
 		        access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		        ingested_at, written_by,
-		        trigger_condition, utility_weight, consolidated_from,
+		        trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		        0 AS relevance_score
 		 FROM memory_items WHERE id = ?`,
 		id,
@@ -1140,6 +1169,7 @@ func (s *Store) scanMemoryItem(row *sql.Row) (*MemoryItem, error) {
 		&m.AccessCount, &m.LastAccessed, &m.ValidFrom, &m.ValidTo, &m.SupersededAt, &m.SessionID, &m.TrustLevel,
 		&m.IngestedAt, &m.WrittenBy,
 		&m.TriggerCondition, &m.UtilityWeight, &m.ConsolidatedFrom,
+		&m.DreamKeys, &m.DerivedFrom,
 		&m.RelevanceScore,
 	); err != nil {
 		return nil, err
@@ -1161,6 +1191,7 @@ func (s *Store) scanMemoryRow(rows rowScanner) (*MemoryItem, error) {
 		&m.AccessCount, &m.LastAccessed, &m.ValidFrom, &m.ValidTo, &m.SupersededAt, &m.SessionID, &m.TrustLevel,
 		&m.IngestedAt, &m.WrittenBy,
 		&m.TriggerCondition, &m.UtilityWeight, &m.ConsolidatedFrom,
+		&m.DreamKeys, &m.DerivedFrom,
 		&m.RelevanceScore,
 	); err != nil {
 		return nil, err
@@ -1427,13 +1458,14 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from,
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) < julianday(?) OR (julianday(updated_at) = julianday(?) AND id < ?)) AND status = 'active'
+		  AND `+derivedSourceEligibleSQL("")+`
 		ORDER BY julianday(updated_at) DESC, id DESC
 		LIMIT ?`,
-		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
+		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, "now", "now", count,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: before query: %w", err)
@@ -1463,13 +1495,14 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from,
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) > julianday(?) OR (julianday(updated_at) = julianday(?) AND id > ?)) AND status = 'active'
+		  AND `+derivedSourceEligibleSQL("")+`
 		ORDER BY julianday(updated_at) ASC, id ASC
 		LIMIT ?`,
-		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
+		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, "now", "now", count,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: after query: %w", err)
@@ -1491,8 +1524,8 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 	// Count total in range for context
 	var total int
 	s.db.QueryRow(
-		`SELECT COUNT(*) FROM memory_items WHERE project_id = ? AND status = 'active'`,
-		anchor.ProjectID,
+		`SELECT COUNT(*) FROM memory_items WHERE project_id = ? AND status = 'active' AND `+derivedSourceEligibleSQL(""),
+		anchor.ProjectID, "now", "now",
 	).Scan(&total)
 
 	return &MemoryTimelineResult{
@@ -1582,12 +1615,12 @@ func (s *Store) GetRelated(id int64, relation string) ([]MemoryItem, error) {
 	          m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 	          m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 	          ingested_at, written_by,
-	          trigger_condition, utility_weight, consolidated_from,
+	          trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 	          0 AS relevance_score
 	          FROM memory_items m
 	          JOIN memory_relations r ON (r.to_obs_id = m.id OR r.from_obs_id = m.id)
-	          WHERE (r.from_obs_id = ? OR r.to_obs_id = ?)`
-	args := []any{id, id}
+	          WHERE (r.from_obs_id = ? OR r.to_obs_id = ?) AND ` + derivedSourceEligibleSQL("m")
+	args := []any{id, id, "now", "now"}
 	if relation != "" {
 		query += ` AND r.relation = ?`
 		args = append(args, relation)
@@ -1626,7 +1659,7 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 		     domain, evidence_json, applies_to_json, related_json, classification,
 		     access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		     ingested_at, written_by,
-		     trigger_condition, utility_weight, consolidated_from,
+		     trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN obs_entities oe ON oe.obs_id = m.id
@@ -1634,8 +1667,9 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 		 WHERE lower(e.name) = lower(?)
 		   AND m.status = ?
 		   AND (m.valid_from IS NULL OR m.valid_from = '' OR julianday(m.valid_from) <= julianday(?))
-		   AND (m.valid_to IS NULL OR m.valid_to = '' OR julianday(m.valid_to) > julianday(?))`
-	args := []any{entity, MemoryStatusActive, asofStr, asofStr}
+		   AND (m.valid_to IS NULL OR m.valid_to = '' OR julianday(m.valid_to) > julianday(?))
+		   AND ` + derivedSourceEligibleSQL("m")
+	args := []any{entity, MemoryStatusActive, asofStr, asofStr, asofStr, asofStr}
 	if strings.TrimSpace(project) != "" {
 		query += ` AND e.project_key = ?`
 		args = append(args, project)
@@ -1669,7 +1703,7 @@ func (s *Store) GetLineage(topicKey string) ([]MemoryItem, error) {
 		     m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		     m.ingested_at, m.written_by,
-		     m.trigger_condition, m.utility_weight, m.consolidated_from,
+		     m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN memory_relations r ON r.to_obs_id = m.id
@@ -1680,10 +1714,11 @@ func (s *Store) GetLineage(topicKey string) ([]MemoryItem, error) {
 		     WHERE m2.title LIKE ? AND r2.relation = ?
 		   )
 		   AND m.status = ?
+		   AND ` + derivedSourceEligibleSQL("m") + `
 		 ORDER BY m.updated_at DESC`
 
 	pattern := "%" + topicKey + "%"
-	rows, err := s.queryItHook(s.db, query, RelationSupersedes, pattern, RelationSupersedes, MemoryStatusActive)
+	rows, err := s.queryItHook(s.db, query, RelationSupersedes, pattern, RelationSupersedes, MemoryStatusActive, "now", "now")
 	if err != nil {
 		return nil, err
 	}
@@ -1710,16 +1745,17 @@ func (s *Store) GetSupersededBy(obsID int64) ([]MemoryItem, error) {
 		     m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		     m.ingested_at, m.written_by,
-		     m.trigger_condition, m.utility_weight, m.consolidated_from,
+		     m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN memory_relations r ON r.to_obs_id = m.id
 		 WHERE r.from_obs_id = ?
 		   AND r.relation = ?
 		   AND m.status = ?
+		   AND ` + derivedSourceEligibleSQL("m") + `
 		 ORDER BY m.updated_at DESC`
 
-	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, MemoryStatusActive)
+	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, MemoryStatusActive, "now", "now")
 	if err != nil {
 		return nil, err
 	}
@@ -1919,7 +1955,7 @@ func (s *Store) GetConsolidationCandidates(project, domain string) ([]Consolidat
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at,
 		       session_id, trust_level, ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from, 0 AS relevance_score
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from, 0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?`
 	args := []any{MemoryStatusCandidate}

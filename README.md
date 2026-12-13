@@ -62,6 +62,28 @@ and validity windows, as checked by
 A later save with similar wording can leave both decisions active.
 Review the source before acting on a remembered decision.
 
+## Optional offline dreaming
+
+`ohara dream` explicitly enriches existing memories with a local,
+OpenAI-compatible chat model; search, pack and prime never call it. For example:
+
+```sh
+ohara dream --project ledger --ops cues,facts,supersede --url http://localhost:8091/v1 --model qwen --json
+```
+
+The model receives the selected memory text, so use a trusted local endpoint.
+`OHARA_DREAM_URL` defaults to `http://localhost:8080/v1`; `OHARA_DREAM_MODEL`
+supplies the model name. Without `--project` all projects are eligible.
+`--limit` caps memories per operation and `--concurrency` defaults to two.
+Cues are search-only and are omitted from memory, file-context, pack and
+search HTTP responses; long memories can produce derived facts that should be
+reviewed against their sources. Context identifies these facts by source ID
+and excludes them when their source is inactive. Supersession proposals create
+relations; add `--apply-supersession` to update the replaced memories.
+Failures are counted in the report and retried on the next run; the report
+includes up to 20 redacted failure details, and the latest details are stored
+in SQLite's `memory_jobs.last_error`. The CLI exits nonzero on failure.
+
 ## What the evidence supports
 
 [BENCHMARKS.md](BENCHMARKS.md) reports search ranks, pack relevance, token

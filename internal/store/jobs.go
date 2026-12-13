@@ -165,6 +165,7 @@ func (s *Store) claimNextJob() (*MemoryJob, error) {
 			`SELECT id, memory_id, job_type, status, attempts, last_error, available_at, created_at, updated_at
 			 FROM memory_jobs
 			 WHERE status IN (?, ?)
+			   AND job_type NOT IN ('dream_cues', 'dream_facts', 'dream_supersede', 'dream_supersede_apply')
 			   AND available_at <= strftime('%Y-%m-%dT%H:%M:%f','now')
 			 ORDER BY available_at ASC, id ASC
 			 LIMIT 1`,

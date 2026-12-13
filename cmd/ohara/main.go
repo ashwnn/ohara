@@ -206,6 +206,7 @@ var cmdCheck = realCmdCheck
 var cmdServe = realCmdServe
 var cmdPrime = realCmdPrime
 var cmdPack = realCmdPack
+var cmdDream = realCmdDream
 var cmdJobs = realCmdJobs
 var cmdValidate = realCmdValidate
 var cmdDoctor = realCmdDoctor
@@ -244,6 +245,7 @@ func printUsage() {
 	fmt.Println("  setup [agent]      Set up plugin for an agent")
 	fmt.Println("  prime [project]   Build AI-optimised context pack for injection")
 	fmt.Println("  pack [project]    Build context pack from memory items")
+	fmt.Println("  dream             Enrich memories offline using a local model")
 	fmt.Println("  jobs run --once   Drain durable memory jobs once")
 	fmt.Println("  validate          Validate database schema and data integrity")
 	fmt.Println("  doctor [--fix]   Run health checks with optional auto-fix")
@@ -258,6 +260,8 @@ func printUsage() {
 	fmt.Println("  OHARA_SOCKET      Unix socket path (takes priority over HTTP_ADDR)")
 	fmt.Println("  OHARA_SYNC_DIR    Sync chunk directory (default .ohara/ in cwd)")
 	fmt.Println("  OHARA_PROJECT     Project name for session context")
+	fmt.Println("  OHARA_DREAM_URL   Local model API URL (default http://localhost:8080/v1)")
+	fmt.Println("  OHARA_DREAM_MODEL Local model name")
 }
 
 func printPostInstall(agent string) {
@@ -2103,7 +2107,7 @@ func main() {
 	case "serve", "mcp", "tui", "search", "save", "timeline",
 		"context", "stats", "export", "import", "sync",
 		"setup", "projects", "jobs",
-		"prime", "pack", "validate", "doctor", "consolidate", "tools":
+		"prime", "pack", "dream", "validate", "doctor", "consolidate", "tools":
 		cfg, err := store.DefaultConfig()
 		if err != nil {
 			fatal("config: " + err.Error())
@@ -2145,6 +2149,8 @@ func main() {
 			cmdPrime(cfg)
 		case "pack":
 			cmdPack(cfg)
+		case "dream":
+			cmdDream(cfg)
 		case "validate":
 			cmdValidate(cfg)
 		case "doctor":

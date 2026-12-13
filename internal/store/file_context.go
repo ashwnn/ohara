@@ -65,12 +65,12 @@ func (s *Store) FileHistory(path, projectID string, limit int) ([]MemoryItem, er
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from,
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
-		  AND ` + notExpiredSQL("")
-	args := []any{MemoryStatusActive}
+		  AND ` + notExpiredSQL("") + " AND " + derivedSourceEligibleSQL("")
+	args := []any{MemoryStatusActive, "now", "now"}
 	sqlQ += " AND (superseded_by IS NULL OR superseded_by = 0)"
 	if projectID != "" {
 		sqlQ += " AND project_id = ?"

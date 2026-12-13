@@ -17,6 +17,7 @@ type primeMemory struct {
 	Body           string              `json:"body" xml:",chardata"`
 	Tags           []string            `json:"tags" xml:"-"`
 	Classification string              `json:"classification" xml:"-"`
+	DerivedFrom    *int64              `json:"derived_from,omitempty" xml:"derived_from,attr,omitempty"`
 	Why            *map[string]float64 `json:"why,omitempty" xml:"-"`
 	WhyXML         string              `json:"-" xml:"why,attr,omitempty"`
 }
@@ -79,7 +80,7 @@ func (s *Store) BuildPrime(p PackParams, format string, showActor bool) (string,
 
 	convert := func(entry contextEntry) primeMemory {
 		item := entry.cand.Item
-		memory := primeMemory{ID: item.ID, Kind: item.Kind, Title: item.Title, Body: entry.body, Tags: item.Tags, Classification: item.Classification}
+		memory := primeMemory{ID: item.ID, Kind: item.Kind, Title: item.Title, Body: entry.body, Tags: item.Tags, Classification: item.Classification, DerivedFrom: item.DerivedFrom}
 		if p.Explain {
 			why := make(map[string]float64)
 			for key, value := range entry.cand.Components {
@@ -127,6 +128,7 @@ func (s *Store) BuildPrime(p PackParams, format string, showActor bool) (string,
 			for _, entry := range entries {
 				item := entry.cand.Item
 				fmt.Fprintf(&b, "\n**%s** (%s)", item.Title, item.Kind)
+				b.WriteString(derivedFromAnnotation(item))
 				if len(item.Tags) > 0 {
 					fmt.Fprintf(&b, " [%s]", strings.Join(item.Tags, ", "))
 				}

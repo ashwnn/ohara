@@ -265,38 +265,45 @@ func (s *Server) needsRedaction(r *http.Request) bool {
 	return claims.IsLowTrust()
 }
 
-// redactMemories filters and redacts memory items based on the request's
-// auth context. Passes through unchanged for admin/write/nil-claims callers.
+// redactMemories filters and redacts memory items based on the request's auth context.
 func (s *Server) redactMemories(r *http.Request, items []store.MemoryItem) []store.MemoryItem {
-	return store.FilterByTrustLevel(items, s.needsRedaction(r))
+	items = store.FilterByTrustLevel(items, s.needsRedaction(r))
+	for i := range items {
+		items[i].DreamKeys = ""
+	}
+	return items
 }
 
 // redactMemory filters and redacts a single memory item.
 func (s *Server) redactMemory(r *http.Request, item *store.MemoryItem) *store.MemoryItem {
-	if item == nil || !s.needsRedaction(r) {
-		return item
-	}
-	if !store.VisibleTrustLevelsForLowTrust[item.TrustLevel] {
+	if item == nil {
 		return nil
 	}
-	redacted := item.Redacted()
-	return &redacted
+	result := *item
+	result.DreamKeys = ""
+	if s.needsRedaction(r) {
+		if !store.VisibleTrustLevelsForLowTrust[result.TrustLevel] {
+			return nil
+		}
+		result = result.Redacted()
+	}
+	return &result
 }
 
 // redactTimelineResult applies trust-level filtering to a timeline result.
 func (s *Server) redactTimelineResult(r *http.Request, tr *store.MemoryTimelineResult) *store.MemoryTimelineResult {
-	if tr == nil || !s.needsRedaction(r) {
-		return tr
+	if tr == nil {
+		return nil
 	}
-	// Redact the anchor
-	if !store.VisibleTrustLevelsForLowTrust[tr.Anchor.TrustLevel] {
-		// Anchor is blocked; return empty result
+	anchor := s.redactMemory(r, &tr.Anchor)
+	if anchor == nil {
 		return &store.MemoryTimelineResult{}
 	}
-	tr.Anchor = tr.Anchor.Redacted()
-	tr.Before = store.FilterByTrustLevel(tr.Before, true)
-	tr.After = store.FilterByTrustLevel(tr.After, true)
-	return tr
+	result := *tr
+	result.Anchor = *anchor
+	result.Before = s.redactMemories(r, tr.Before)
+	result.After = s.redactMemories(r, tr.After)
+	return &result
 }
 
 // logAudit records a handler-level audit entry for a successful mutation.
@@ -1138,7 +1145,7 @@ func (s *Server) handleFileHistory(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	items = store.FilterByTrustLevel(items, s.needsRedaction(r))
+	items = s.redactMemories(r, items)
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"path":  path,
 		"items": items,
@@ -1175,7 +1182,7 @@ func (s *Server) handleFileContext(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	result.MemoryItems = store.FilterByTrustLevel(result.MemoryItems, s.needsRedaction(r))
+	result.MemoryItems = s.redactMemories(r, result.MemoryItems)
 	jsonResponse(w, http.StatusOK, result)
 }
 

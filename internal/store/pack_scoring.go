@@ -122,7 +122,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 				matches = append(matches, item)
 			}
 		}
-		activeIDs, err := s.activeTaskCandidateIDs(matches)
+		activeIDs, err := s.activeTaskCandidateIDs(matches, firstNonEmpty(p.Asof, "now"))
 		if err != nil {
 			return nil, fmt.Errorf("filter task candidates: %w", err)
 		}
@@ -198,17 +198,18 @@ func taskCandidateEligible(item MemoryItem, p PackParams) bool {
 	return true
 }
 
-func (s *Store) activeTaskCandidateIDs(items []MemoryItem) (map[int64]bool, error) {
+func (s *Store) activeTaskCandidateIDs(items []MemoryItem, asof string) (map[int64]bool, error) {
 	active := make(map[int64]bool, len(items))
 	if len(items) == 0 {
 		return active, nil
 	}
-	args := make([]any, 0, len(items))
+	args := make([]any, 0, len(items)+2)
+	args = append(args, asof, asof)
 	for _, item := range items {
 		args = append(args, item.ID)
 	}
 	query := `SELECT id FROM memory_items WHERE status = 'active' AND (superseded_by IS NULL OR superseded_by = 0) AND ` +
-		notExpiredSQL("") + ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + `)`
+		notExpiredSQL("") + " AND " + derivedSourceEligibleSQL("") + ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + `)`
 	rows, err := s.queryItHook(s.db, query, args...)
 	if err != nil {
 		return nil, err
@@ -229,13 +230,13 @@ func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string
 		       title, body, tags, source, status, superseded_by, expires_at,
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
-		       ingested_at, written_by, trigger_condition, utility_weight, consolidated_from,
+		       ingested_at, written_by, trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
-		  AND ` + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("")
+		  AND ` + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("") + " AND " + derivedSourceEligibleSQL("")
 	asof := firstNonEmpty(p.Asof, "now")
-	args := []any{MemoryStatusActive, asof, asof}
+	args := []any{MemoryStatusActive, asof, asof, asof, asof}
 	if scope != "" {
 		query += ` AND scope = ?`
 		args = append(args, scope)
@@ -614,9 +615,9 @@ func (s *Store) packStructuralSignals(ids []int64) (map[int64]float64, map[int64
 		JOIN memory_items m2 ON m2.id = oe2.obs_id
 		WHERE oe1.obs_id IN (` + strings.Join(ph, ",") + `)
 		  AND m2.status = ?
-		  AND ` + notExpiredSQL("m2") + `
+		  AND ` + notExpiredSQL("m2") + ` AND ` + derivedSourceEligibleSQL("m2") + `
 		GROUP BY oe1.obs_id`
-	entityArgs := append(append([]any{}, args...), MemoryStatusActive)
+	entityArgs := append(append([]any{}, args...), MemoryStatusActive, "now", "now")
 	rows, err := s.queryItHook(s.db, entityQuery, entityArgs...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pack structural entities: %w", err)

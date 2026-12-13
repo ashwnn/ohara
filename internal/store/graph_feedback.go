@@ -147,13 +147,13 @@ func (s *Store) GraphContext(project, entity string, limit int) ([]MemoryItem, e
 		     m.title, m.body, m.tags, m.source, m.status, m.superseded_by, m.expires_at,
 		     m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
-		     m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from,
+		     m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
 		     0 AS relevance_score
 		FROM entities e
 		JOIN obs_entities oe ON oe.entity_id = e.id
 		JOIN memory_items m ON m.id = oe.obs_id
-		WHERE m.status = ?`
-	args := []any{MemoryStatusActive}
+		WHERE m.status = ? AND ` + derivedSourceEligibleSQL("m")
+	args := []any{MemoryStatusActive, "now", "now"}
 	if project != "" {
 		q += ` AND e.project_key = ?`
 		args = append(args, project)
