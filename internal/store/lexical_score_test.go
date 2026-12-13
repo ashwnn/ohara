@@ -37,3 +37,26 @@ func TestHybridFallbackPrefersSpecificFix(t *testing.T) {
 		t.Fatalf("fallback order=%v err=%v", memoryItemIDs(items), err)
 	}
 }
+
+func TestSparseFallbackAbstains(t *testing.T) {
+	s := newTestStore(t)
+	s.cfg.RetrievalMode = "fts5"
+	if _, err := s.BulkSeedMemories([]BulkSeedMemoryParams{
+		{ProjectID: "ledger", Kind: MemoryKindBugfix, Title: "Fix ledger rounding", Body: "Use decimal arithmetic."},
+		{ProjectID: "ledger", Kind: MemoryKindPattern, Title: "Frontend notes", Body: "Track colour palettes."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"fix typography", 0}, {"distributed stream processing notes", 0}, {"migrate decimal compiler plugin", 0},
+		{"fix rounding", 1}, {"ledger rounding regression", 1}, {"decimal", 1},
+	} {
+		items, err := s.SearchMemories(tc.query, "ledger", "", "", "", "", 5, "")
+		if err != nil || len(items) != tc.want {
+			t.Errorf("%q returned %v err=%v", tc.query, memoryItemIDs(items), err)
+		}
+	}
+}

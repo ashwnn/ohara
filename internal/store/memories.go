@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ashwnn/ohara/internal/redact"
 )
@@ -843,6 +844,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 	if len(items) == 0 && ftsFallbackQuery != "" && ftsFallbackQuery != ftsQuery {
 		fallbackItems, fallbackErr := runFTS(ftsFallbackQuery, max(30, limit*6))
 		if fallbackErr == nil {
+			fallbackItems = filterSparseFallback(fallbackItems, rawFTSQuery)
 			minTermHits := 1
 			if len(fallbackTerms) >= 12 {
 				minTermHits = 2
@@ -998,6 +1000,62 @@ func sanitizeFTSAnd(raw string) string {
 		return sanitizeFTS(raw)
 	}
 	return strings.Join(terms, " ")
+}
+
+func taskWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+func queryTerms(raw string) map[string][]string {
+	terms := map[string][]string{}
+	for _, word := range taskWords(raw) {
+		if _, skip := ftsFallbackStopWords[word]; skip || len(word) < 2 {
+			continue
+		}
+		variants := buildFallbackTerms(word)
+		if len(variants) == 0 {
+			variants = []string{word}
+		}
+		terms[word] = variants
+	}
+	return terms
+}
+
+func matchingTerms(item MemoryItem, terms map[string][]string) int {
+	hits := 0
+	words := map[string]bool{}
+	for _, word := range taskWords(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " ") + " " + item.TriggerCondition) {
+		words[word] = true
+	}
+	for _, variants := range terms {
+		for _, variant := range variants {
+			if words[variant] {
+				hits++
+				break
+			}
+		}
+	}
+	return hits
+}
+
+func filterSparseFallback(items []MemoryItem, raw string) []MemoryItem {
+	terms := queryTerms(raw)
+	if len(terms) < 2 {
+		return items
+	}
+	minHits := 1
+	if len(terms) >= 4 {
+		minHits = 2
+	}
+	for _, verb := range []string{"add", "fix", "implement", "update", "change", "use", "make"} {
+		delete(terms, verb)
+	}
+	for _, item := range items {
+		if matchingTerms(item, terms) >= minHits {
+			return items
+		}
+	}
+	return nil
 }
 
 func buildFallbackTerms(raw string) []string {
