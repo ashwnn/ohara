@@ -662,9 +662,13 @@ func TestCmdExportDefaultAndCmdImportErrors(t *testing.T) {
 	}
 
 	badPath := filepath.Join(workDir, "missing", "out.json")
+	writeErr := os.WriteFile(badPath, nil, 0644)
+	if !errors.Is(writeErr, os.ErrNotExist) {
+		t.Fatalf("expected missing output directory, got %v", writeErr)
+	}
 	withArgs(t, "ohara", "export", badPath)
 	_, stderr, recovered = captureOutputAndRecover(t, func() { cmdExport(cfg) })
-	if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "no such file or directory") {
+	if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "write "+badPath+":") || !strings.Contains(stderr, writeErr.Error()) {
 		t.Fatalf("expected export write fatal, panic=%v stderr=%q", recovered, stderr)
 	}
 

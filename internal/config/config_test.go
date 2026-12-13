@@ -152,8 +152,8 @@ func TestLoadEnvOverrides(t *testing.T) {
 		t.Errorf("SyncDir: got %q, want /custom/sync", cfg.SyncDir)
 	}
 	// SnapshotDir should default to {DataDir}/snapshots.
-	if cfg.SnapshotDir != "/custom/data/snapshots" {
-		t.Errorf("SnapshotDir: got %q, want /custom/data/snapshots", cfg.SnapshotDir)
+	if want := filepath.Join("/custom/data", "snapshots"); cfg.SnapshotDir != want {
+		t.Errorf("SnapshotDir: got %q, want %q", cfg.SnapshotDir, want)
 	}
 }
 
