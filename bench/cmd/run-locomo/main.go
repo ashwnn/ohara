@@ -102,7 +102,11 @@ func main() {
 	fmt.Println("Ohara LoCoMo benchmark")
 	fmt.Println()
 	fmt.Printf("Fixture: %s\n", report.FixtureDescription)
-	fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	if report.Embedder != "" {
+		fmt.Printf("Mode: %s (embedder: %s)\n", report.RetrievalMode, report.Embedder)
+	} else {
+		fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	}
 	fmt.Printf("Embedded memories: %d\n", report.EmbeddedMemories)
 	fmt.Printf("Questions: %d\n", report.TotalQuestions)
 	fmt.Printf("Passed: %d\n", report.PassedQuestions)

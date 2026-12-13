@@ -103,7 +103,7 @@ type SweepMode struct {
 func DefaultSweepModes() []SweepMode {
 	return []SweepMode{
 		{Name: "fts5", Mode: "fts5"},
-		{Name: "hybrid-deterministic", Mode: "hybrid"},
+		{Name: embedenv.HybridSweepName(), Mode: "hybrid"},
 	}
 }
 
@@ -154,6 +154,7 @@ type Report struct {
 	JudgeEnabled       bool               `json:"judge_enabled"`
 	JudgeMeanScore     float64            `json:"judge_mean_score,omitempty"`
 	RetrievalMode      string             `json:"retrieval_mode"`
+	Embedder           string             `json:"embedder,omitempty"` // hybrid only: e.g. "deterministic-test" or "openai/<model>"
 	EmbeddedMemories   int                `json:"embedded_memories"`
 }
 
@@ -430,6 +431,9 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		RetrievalMode:      retrievalMode,
 		EmbeddedMemories:   embeddedMemories,
 	}
+	if strings.EqualFold(retrievalMode, "hybrid") {
+		report.Embedder = embedenv.HybridEmbedderLabel()
+	}
 	if opts.Judge != nil {
 		var sum float64
 		count := 0
@@ -518,10 +522,7 @@ func seedBeamStore(facts []DeriveFact, mode string, workers int, pprRerank bool)
 	cfg.SQLiteTempStoreMemory = true
 	cfg.RetrievalMode = "fts5"
 	if strings.EqualFold(mode, "hybrid") {
-		cfg.RetrievalMode = "hybrid"
-		cfg.EmbeddingBackend = "deterministic-test"
-		cfg.EmbeddingDim = 128
-		embedenv.Apply(&cfg)
+		embedenv.ConfigureHybrid(&cfg)
 	}
 	s, err := store.New(cfg)
 	if err != nil {

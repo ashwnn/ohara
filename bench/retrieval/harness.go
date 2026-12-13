@@ -111,7 +111,7 @@ func DefaultSweepModes() []SweepMode {
 // OHARA_BENCH_EMBEDDING_BACKEND override, when one is configured.
 func sweepModesWithOverride(modes []SweepMode) []SweepMode {
 	if ov, ok := embedenv.FromEnv(); ok {
-		modes = append(modes, SweepMode{Name: "hybrid-" + ov.Backend, Mode: "hybrid", Embedding: ov.Backend})
+		modes = append(modes, SweepMode{Name: ov.SweepName(), Mode: "hybrid", Embedding: ov.Backend})
 	}
 	return modes
 }

@@ -159,7 +159,11 @@ func main() {
 	fmt.Println("Ohara LongMemEval benchmark")
 	fmt.Println()
 	fmt.Printf("Fixture: %s\n", report.FixtureDescription)
-	fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	if report.Embedder != "" {
+		fmt.Printf("Mode: %s (embedder: %s)\n", report.RetrievalMode, report.Embedder)
+	} else {
+		fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	}
 	fmt.Printf("Embedded memories: %d\n", report.EmbeddedMemories)
 	if report.JudgeEnabled {
 		label := judgeLabel(report, *useOllamaJudge, *ollamaModel)

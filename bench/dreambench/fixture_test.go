@@ -3,6 +3,8 @@ package dreambench
 import (
 	"strings"
 	"testing"
+
+	"github.com/ashwnn/ohara/internal/store"
 )
 
 func loadRepoFixture(t *testing.T) Fixture {
@@ -49,6 +51,22 @@ func TestFixtureIsValid(t *testing.T) {
 	}
 	if f.Noise.Count <= 0 {
 		t.Error("fixture has no noise")
+	}
+}
+
+// TestFixtureAgesWithinExpiry guards against seeding memories a real store
+// would already have expired: the harness backdates updated_at/created_at but
+// AddMemory computes expires_at from insert time, so an over-age memory would
+// stay active in the benchmark while being gone in production. The window is
+// the store's own per-kind TTL (store.MemoryTTL); 0 means the kind never expires.
+func TestFixtureAgesWithinExpiry(t *testing.T) {
+	f := loadRepoFixture(t)
+	for _, m := range f.Memories {
+		ttl := store.MemoryTTL(m.Kind)
+		if ttl > 0 && m.UpdatedDaysAgo >= ttl {
+			t.Errorf("memory %s (%s) is %d days old but %s memories expire after %d days",
+				m.Key, m.Kind, m.UpdatedDaysAgo, m.Kind, ttl)
+		}
 	}
 }
 

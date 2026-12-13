@@ -228,7 +228,7 @@
       "classification": "foundational",
       "title": "March checkout outage",
       "body": "Checkout failed for 40 minutes when the tax provider rate-limited us; we now cache tax quotes for 10 minutes and fail open to the last quote.",
-      "updated_days_ago": 95
+      "updated_days_ago": 20
     },
     {
       "key": "s1_old",
@@ -359,7 +359,7 @@
       "classification": "observational",
       "title": "Kafka throughput benchmark",
       "body": "Measured 120k messages per second on a 3-broker cluster during the evaluation spike.",
-      "updated_days_ago": 125
+      "updated_days_ago": 60
     },
     {
       "key": "d02",
