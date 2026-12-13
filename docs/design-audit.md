@@ -15,7 +15,7 @@ Each row separates an implementation fact from my assessment.
 
 | Area | Observed in the tree | Assessment |
 | --- | --- | --- |
-| Agent interface | [MCP registration](../internal/mcp/mcp.go) has 38 `mcp.NewTool` call sites, including compatibility search/fetch, multiple context tools, curation and administration. `ResolveTools` supports profiles. | The README's 35 is a poor contract. Advertise a small workflow. Tool count says nothing about agents choosing correctly. |
+| Agent interface | [MCP registration](../internal/mcp/mcp.go) has 38 `mcp.NewTool` call sites, including compatibility search/fetch, multiple context tools, curation and administration. `ResolveTools` supports profiles. | The earlier README advertised 35 tools. A fixed count is a poor contract. Advertise a small workflow. Tool count says nothing about agents choosing correctly. |
 | Local retrieval | [AddMemory and SearchMemories](../internal/store/memories.go) store typed rows, apply project filters and try AND then OR. FTS relevance uses `1/(1+fts.rank)`. | Keep typed provenance and lexical search for identifiers. The reciprocal has a pole at -1 and changes sign across it. Test ranking on rare identifiers before tuning more boosts. |
 | Hybrid | [hybrid.go](../internal/store/hybrid.go) combines ranks, lexical bonuses and metadata. The test embedder hashes tokens. [SearchMemories](../internal/store/memories.go) tolerates vector errors. | Optional hybrid earns an experiment. A configured backend alone cannot establish that vectors contributed. Require a vector-only witness. |
 | Graph | [ppr.go](../internal/store/ppr.go) expands sparse sets via relations and fetches neighbors by ID. [pack_scoring.go](../internal/store/pack_scoring.go) credits both ends of a link, even a contradiction. | Keep explicit lineage. Leave PPR off until it preserves search filters and beats a lexical baseline on linked coding tasks. A link is weak evidence of usefulness. |
@@ -28,7 +28,10 @@ Each row separates an implementation fact from my assessment.
 
 Reproduce the source count from the repository root in PowerShell with
 `(rg 'mcp.NewTool\(' internal/mcp/mcp.go | Measure-Object).Count`.
-This counts call sites, not tools available to a given client.
+The count covers registration sites. A client's tools depend on its profile.
+Inspect the previous claim with `git show ccc91c7:README.md | Select-String "35 MCP tools"`.
+For the original implementation of a linked file, use `git show ccc91c7:internal/store/memories.go`
+with the corresponding repository path.
 
 ## Session goal, set before implementation
 
@@ -48,3 +51,72 @@ deterministic hybrid. Apply these gates separately to each mode.
 4. Verify hybrid indexing and a vector-only result. Publish reproducible
    measurements and limit README claims to demonstrated behavior. No semantic
    quality or coding productivity claim follows from these tests.
+
+## What changed
+
+- [Search and list filters](../internal/store/memories.go) now exclude ended
+  and future windows from current reads. The FTS query, [vector reads](../internal/store/hybrid.go)
+  and [PPR neighbor fetch](../internal/store/ppr.go) share the search predicate.
+  [Pack candidate SQL](../internal/store/pack_scoring.go) also checks validity
+  and replacement pointers before limiting. [Window tests](../internal/store/current_context_test.go)
+  exercise explicit historical reads. [Graph tests](../internal/store/task_context_test.go)
+  check that an eligible neighbor survives while foreign, expired and archived
+  neighbors stay out. The previous test explicitly required a foreign result.
+- [Lexical scoring](../internal/store/memories.go) now uses `1 - fts.rank`.
+  The old formula gave a negative score to an exact rare identifier.
+  Correcting it exposed unrelated OR matches previously hidden by low scores.
+  On fallback, common coding verbs cannot be the only evidence for a
+  multi-term query. Longer queries need independent matches in at least one
+  candidate. Secondary results remain available. [Hybrid fusion](../internal/store/hybrid.go)
+  scales the fallback lexical bonus by relative term overlap.
+  [Regression tests](../internal/store/lexical_score_test.go) cover these failures.
+- [Task selection](../internal/store/pack_scoring.go) keeps the highest
+  overlap among eligible search hits. It requires at least two distinct query
+  terms for multi-term tasks and a match for a single term. Matching considers
+  title, body, tags and trigger after trust filtering, with simple plural
+  variants. [Pack selection](../internal/store/pack.go) drops other sessions'
+  observations before explanations. [Markdown prime](../internal/store/prime.go)
+  returns empty text on task abstention. Structured formats retain their envelopes.
+- The [coding suite](../bench/retrieval/coding_test.go) measures ranked search
+  and rendered context on the same labels. In separate runs the older
+  [retrieval](../bench/retrieval/harness.go) and [quality](../bench/quality/quality_test.go)
+  fixtures hit SQLite locks during seeding. Their test stores now pin lexical
+  mode unless overridden and skip the [background worker](../internal/store/jobs.go).
+  The retrieval harness explicitly indexes available hybrid backends before
+  queries. `TestRetrievalHybridReadyAtSeed` observed zero indexed rows for its
+  fixture before this change. Production job scheduling is unchanged.
+
+## Results and interpretation
+
+[Measurements and commands](../BENCHMARKS.md) cover the same 168-row
+fixture before and after the changes. All four criteria passed.
+
+| Criterion | Evidence in both modes |
+| --- | --- |
+| Ranked retrieval | Architecture Recall@3 and MRR@3 were 0.800. Both were 1.000 in each other positive scenario. |
+| Pack quality | Minimum scenario recall and precision were 0.800. Efficiency ranged from 0.558 to 0.701. No pack exceeded the requested budget. |
+| Isolation and abstention | Zero forbidden results. Negative tasks producing a nonempty pack fell from 5/5 to 0/5 per mode. |
+| Reproducible evidence | The hybrid run indexed every record. A pattern outside the strict FTS result appeared in hybrid. The README links to the tests and drops unsupported release, speed, sync and productivity claims. |
+
+My interpretation is that the strongest case for Ohara is selective recall of
+explicit decisions inside a known project. On the webhook tasks, FTS5 already
+had MRR@3 of 1.000 while only 0.151 of pack tokens were relevant under this
+metric. Improving search rank alone could not solve that problem.
+
+## What remains unproven
+
+- Both modes missed the paraphrase about persistence ownership. The task
+  filter can discard a useful vector-only match, a file-only hint or a second
+  decision with fewer shared terms. More permissive search can still return
+  noise. The hash backend cannot settle the semantic tradeoff.
+- Supersession assumes an explicit retirement. Independent saves can remain
+  contradictory. I would add a stable decision subject and a transactional
+  replacement operation before automating conflict resolution.
+- The test labels whole memories. It does not verify each sentence against
+  the current checkout or price every transport and explanation. See
+  [token counting](../internal/token/count.go) and [prime rendering](../internal/store/prime.go).
+- The fixture cannot measure the value of PPR, consolidation, outcome
+  feedback or sync. The next evaluation should compare the same repository
+  tasks with no memory, a checked-in decision log and Ohara. Grade patches
+  with hidden tests and record total prompt tokens and stale advice followed.
+  LongMemEval-S hybrid remains invalid. No official dataset run was made.
