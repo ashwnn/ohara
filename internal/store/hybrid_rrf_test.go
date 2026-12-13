@@ -817,7 +817,7 @@ func TestVectorSearchSkipsDimMismatchedEmbeddings(t *testing.T) {
 	}
 
 	// vectorSearchMemories should skip the 2-d stored embedding and return no candidates.
-	results, err := s.vectorSearchMemories(queryVec, "ohara", "", "", "", MemoryStatusActive, "", "", temporalFilters{}, 10)
+	results, err := s.vectorSearchMemories(queryVec, searchFilter("ohara", "", "", "", MemoryStatusActive, "", temporalFilters{}), 10)
 	if err != nil {
 		t.Fatalf("vectorSearchMemories: %v", err)
 	}

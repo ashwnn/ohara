@@ -428,7 +428,7 @@ const pprGraphHops = 3
 // It is the single entry point wired into the hybrid search path.
 // Returns reordered items. When the graph is empty or single-node,
 // returns items unchanged (no-op).
-func (s *Store) pprRerank(query string, items []MemoryItem) []MemoryItem {
+func (s *Store) pprRerank(query string, items []MemoryItem, filter memoryFilter) []MemoryItem {
 	if len(items) == 0 || query == "" {
 		return items
 	}
@@ -453,7 +453,7 @@ func (s *Store) pprRerank(query string, items []MemoryItem) []MemoryItem {
 	// to surface connected facts that would otherwise be invisible.
 	expanded := false
 	if len(items) < pprSparseThreshold {
-		expandedList := s.expandCandidateSet(candidateIDs, relations, items)
+		expandedList := s.expandCandidateSet(candidateIDs, relations, items, filter)
 		if len(expandedList) > len(items) {
 			items = expandedList
 			expanded = true
@@ -510,7 +510,7 @@ func (s *Store) pprRerank(query string, items []MemoryItem) []MemoryItem {
 // This is only called when the initial retrieval returns fewer than
 // pprSparseThreshold candidates and the relation graph has edges to traverse.
 // It does not mutate the input items slice.
-func (s *Store) expandCandidateSet(candidateIDs []int64, relations []MemoryRelation, items []MemoryItem) []MemoryItem {
+func (s *Store) expandCandidateSet(candidateIDs []int64, relations []MemoryRelation, items []MemoryItem, filter memoryFilter) []MemoryItem {
 	// BFS from seed IDs through memory_relations up to pprGraphHops hops.
 	visited := make(map[int64]bool, len(candidateIDs)+32)
 	for _, id := range candidateIDs {
@@ -586,7 +586,7 @@ func (s *Store) expandCandidateSet(candidateIDs []int64, relations []MemoryRelat
 	}
 
 	// Fetch full MemoryItems for new IDs.
-	newItems, err := s.fetchMemoryItems(newIDs)
+	newItems, err := s.fetchMemoryItems(newIDs, filter)
 	if err != nil || len(newItems) == 0 {
 		return items
 	}
@@ -603,7 +603,7 @@ func (s *Store) expandCandidateSet(candidateIDs []int64, relations []MemoryRelat
 
 // fetchMemoryItems loads full MemoryItem structs for the given IDs.
 // Returns items in arbitrary order. Non-existent IDs are silently skipped.
-func (s *Store) fetchMemoryItems(ids []int64) ([]MemoryItem, error) {
+func (s *Store) fetchMemoryItems(ids []int64, filter memoryFilter) ([]MemoryItem, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -620,8 +620,9 @@ func (s *Store) fetchMemoryItems(ids []int64) ([]MemoryItem, error) {
 	             ingested_at, written_by,
 	             trigger_condition, utility_weight, consolidated_from,
 	             0 AS relevance_score
-	      FROM memory_items
-	      WHERE id IN (` + strings.Join(ph, ",") + `)`
+	      FROM memory_items mi
+	      WHERE mi.id IN (` + strings.Join(ph, ",") + `) AND ` + filter.where
+	args = append(args, filter.args...)
 
 	rows, err := s.queryItHook(s.db, q, args...)
 	if err != nil {

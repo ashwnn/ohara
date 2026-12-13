@@ -252,10 +252,13 @@ func TestTaskCandidatePassFiltersGraphExpansion(t *testing.T) {
 	}
 	expanded := false
 	for _, item := range raw {
-		expanded = expanded || item.ID == foreign
+		if item.ID == foreign || item.ID == archived || item.ID == expired {
+			t.Errorf("ineligible graph neighbor %d", item.ID)
+		}
+		expanded = expanded || item.ID == wrongKind
 	}
 	if !expanded {
-		t.Fatal("test requires PPR to expand into the foreign project")
+		t.Fatal("expected the active in-project neighbor before filtering by kind")
 	}
 	pack, err := s.BuildPack(taskParams(t, PackParams{ProjectID: "task-secure", Kinds: []string{MemoryKindDecision}, Explain: true}, "webhook"))
 	if err != nil {

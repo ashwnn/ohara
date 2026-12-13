@@ -521,8 +521,7 @@ func (s *Store) canUseVec0KNN(queryEmbedding []float32) bool {
 // RRF fusion. Only called when canUseVec0KNN returns true.
 func (s *Store) vectorSearchVec0Memories(
 	queryEmbedding []float32,
-	projectID, scope, kind, domain, status, originalStatus, writtenBy string,
-	filters temporalFilters,
+	filter memoryFilter,
 	limit int,
 ) ([]MemoryItem, error) {
 	if limit <= 0 {
@@ -590,57 +589,8 @@ func (s *Store) vectorSearchVec0Memories(
 			q += "?"
 			args = append(args, id)
 		}
-		q += `) AND mi.status = ?`
-		args = append(args, status)
-
-		if originalStatus == "" || originalStatus == MemoryStatusActive {
-			q += " AND " + notExpiredSQL("mi")
-			q += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
-		}
-		if projectID != "" {
-			q += " AND mi.project_id = ?"
-			args = append(args, projectID)
-		}
-		if scope != "" {
-			q += " AND mi.scope = ?"
-			args = append(args, scope)
-		}
-		if kind != "" {
-			q += " AND mi.kind = ?"
-			args = append(args, kind)
-		}
-		if domain != "" {
-			q += " AND mi.domain = ?"
-			args = append(args, domain)
-		}
-		if filters.asof != "" {
-			q += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
-			args = append(args, filters.asof, filters.asof)
-		}
-		if filters.since != "" {
-			q += " AND julianday(mi.updated_at) >= julianday(?)"
-			args = append(args, filters.since)
-		}
-		if filters.ingestedAsof != "" {
-			q += " AND julianday(mi.ingested_at) <= julianday(?)"
-			args = append(args, filters.ingestedAsof)
-		}
-		if filters.sessionID != "" {
-			q += " AND mi.session_id = ?"
-			args = append(args, filters.sessionID)
-		}
-		if filters.file != "" {
-			q += " AND mi.applies_to_json LIKE ?"
-			args = append(args, "%"+filters.file+"%")
-		}
-		if filters.path != "" {
-			q += " AND mi.applies_to_json LIKE ?"
-			args = append(args, "%"+filters.path+"%")
-		}
-		if writtenBy != "" {
-			q += " AND mi.written_by = ?"
-			args = append(args, writtenBy)
-		}
+		q += ") AND " + filter.where
+		args = append(args, filter.args...)
 		return q, args
 	}
 
@@ -725,8 +675,7 @@ func (s *Store) scanMemoryRowShare(rows rowScanner, item *MemoryItem) error {
 
 func (s *Store) vectorSearchMemories(
 	queryEmbedding []float32,
-	projectID, scope, kind, domain, status, originalStatus, writtenBy string,
-	filters temporalFilters,
+	filter memoryFilter,
 	limit int,
 ) ([]MemoryItem, error) {
 	if limit <= 0 {
@@ -737,10 +686,7 @@ func (s *Store) vectorSearchMemories(
 	// vec0 table has sufficient coverage. Test embedders (128d/64d) naturally
 	// bypass vec0 and use the brute-force path.
 	if s.canUseVec0KNN(queryEmbedding) {
-		return s.vectorSearchVec0Memories(
-			queryEmbedding, projectID, scope, kind, domain, status, originalStatus, writtenBy,
-			filters, limit,
-		)
+		return s.vectorSearchVec0Memories(queryEmbedding, filter, limit)
 	}
 
 	candidateLimit := limit * 25
@@ -762,59 +708,8 @@ func (s *Store) vectorSearchMemories(
 		       oe.embedding
 		FROM obs_embeddings oe
 		JOIN memory_items mi ON mi.id = oe.obs_id
-		WHERE mi.status = ?`
-	args := []any{status}
-
-	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		sqlQ += " AND " + notExpiredSQL("mi")
-		sqlQ += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
-	}
-	if projectID != "" {
-		sqlQ += " AND mi.project_id = ?"
-		args = append(args, projectID)
-	}
-	if scope != "" {
-		sqlQ += " AND mi.scope = ?"
-		args = append(args, scope)
-	}
-	if kind != "" {
-		sqlQ += " AND mi.kind = ?"
-		args = append(args, kind)
-	}
-	if domain != "" {
-		sqlQ += " AND mi.domain = ?"
-		args = append(args, domain)
-	}
-	if filters.asof != "" {
-		sqlQ += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
-		args = append(args, filters.asof, filters.asof)
-	}
-	if filters.since != "" {
-		sqlQ += " AND julianday(mi.updated_at) >= julianday(?)"
-		args = append(args, filters.since)
-	}
-	if filters.ingestedAsof != "" {
-		sqlQ += " AND julianday(mi.ingested_at) <= julianday(?)"
-		args = append(args, filters.ingestedAsof)
-	}
-	if filters.sessionID != "" {
-		sqlQ += " AND mi.session_id = ?"
-		args = append(args, filters.sessionID)
-	}
-	if filters.file != "" {
-		sqlQ += " AND mi.applies_to_json LIKE ?"
-		args = append(args, "%"+filters.file+"%")
-	}
-	if filters.path != "" {
-		sqlQ += " AND mi.applies_to_json LIKE ?"
-		args = append(args, "%"+filters.path+"%")
-	}
-	if writtenBy != "" {
-		sqlQ += " AND mi.written_by = ?"
-		args = append(args, writtenBy)
-	}
-	sqlQ += " ORDER BY mi.updated_at DESC LIMIT ?"
-	args = append(args, candidateLimit)
+		WHERE ` + filter.where + " ORDER BY mi.updated_at DESC LIMIT ?"
+	args := append(filter.args, candidateLimit)
 
 	rows, err := s.queryItHook(s.db, sqlQ, args...)
 	if err != nil {

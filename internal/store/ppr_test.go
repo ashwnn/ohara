@@ -409,7 +409,7 @@ func TestPPRRerank_Integration(t *testing.T) {
 	query := "What is the vec0 version constraint?"
 
 	// Run PPR rerank.
-	result := s.pprRerank(query, items)
+	result := s.pprRerank(query, items, activePPRFilter())
 
 	if len(result) != 3 {
 		t.Fatalf("expected 3 results, got %d", len(result))
@@ -449,7 +449,7 @@ func TestPPRRerank_NoEdges(t *testing.T) {
 	}
 
 	// No relations between these memories.
-	result := s.pprRerank("foo", items)
+	result := s.pprRerank("foo", items, activePPRFilter())
 
 	if len(result) != 2 {
 		t.Fatalf("expected 2 results, got %d", len(result))
@@ -481,7 +481,7 @@ func TestPPRRerank_EmptyQuery(t *testing.T) {
 		items[i].RelevanceScore = float64(2-i) * 0.5
 	}
 
-	result := s.pprRerank("", items)
+	result := s.pprRerank("", items, activePPRFilter())
 	if result[0].ID != items[0].ID || result[1].ID != items[1].ID {
 		t.Error("empty query should be no-op")
 	}
@@ -502,7 +502,7 @@ func TestPPRRerank_SingleItem(t *testing.T) {
 	items := []MemoryItem{*got}
 	items[0].RelevanceScore = 0.5
 
-	result := s.pprRerank("query", items)
+	result := s.pprRerank("query", items, activePPRFilter())
 	if len(result) != 1 || result[0].ID != items[0].ID {
 		t.Error("single item should be no-op")
 	}
@@ -548,7 +548,7 @@ func TestPPRRerank_GraphExpansion(t *testing.T) {
 	items := []MemoryItem{*got0} // sparse: only 1 candidate
 
 	// Run PPR with a query containing "vec0 constraint" — should expand graph.
-	result := s.pprRerank("What vec0 constraint limits the version?", items)
+	result := s.pprRerank("What vec0 constraint limits the version?", items, activePPRFilter())
 
 	if len(result) < 2 {
 		t.Errorf("graph expansion should add neighbors: got %d items, expected >= 2", len(result))
@@ -590,7 +590,7 @@ func TestPPRRerank_GraphExpansionNoEdges(t *testing.T) {
 	items := []MemoryItem{*got}
 
 	// No relations created. Expansion should be a no-op since there are no edges.
-	result := s.pprRerank("query", items)
+	result := s.pprRerank("query", items, activePPRFilter())
 	if len(result) != 1 {
 		t.Errorf("expected 1 item, got %d (expansion should be no-op without edges)", len(result))
 	}
@@ -633,7 +633,7 @@ func TestPPRRerank_GraphExpansionFetchesAll(t *testing.T) {
 	got.RelevanceScore = 0.8
 	items := []MemoryItem{*got}
 
-	result := s.pprRerank("search query", items)
+	result := s.pprRerank("search query", items, activePPRFilter())
 
 	// With 6 nodes, 2-hop BFS from ids[0] should reach at least ids[1] and ids[2].
 	// (ids[3] is 3 hops away, so not guaranteed.)
@@ -652,3 +652,6 @@ func TestPPRRerank_GraphExpansionFetchesAll(t *testing.T) {
 	}
 }
 
+func activePPRFilter() memoryFilter {
+	return searchFilter("", "", "", "", "", "", temporalFilters{})
+}

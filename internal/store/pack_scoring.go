@@ -102,7 +102,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 	if strings.TrimSpace(p.Task) != "" {
 		var matches []MemoryItem
 		if p.ProjectID != "" {
-			items, err := s.SearchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "")
+			items, err := s.searchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"))
 			if err != nil {
 				return nil, fmt.Errorf("search project task: %w", err)
 			}
@@ -113,7 +113,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 				}
 			}
 		}
-		items, err := s.SearchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "")
+		items, err := s.searchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"))
 		if err != nil {
 			return nil, fmt.Errorf("search global task: %w", err)
 		}
@@ -208,8 +208,9 @@ func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
-		  AND ` + notExpiredSQL("")
-	args := []any{MemoryStatusActive}
+		  AND ` + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("")
+	asof := firstNonEmpty(p.Asof, "now")
+	args := []any{MemoryStatusActive, asof, asof}
 	if scope != "" {
 		query += ` AND scope = ?`
 		args = append(args, scope)

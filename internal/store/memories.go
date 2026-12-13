@@ -32,6 +32,21 @@ func notExpiredSQL(alias string) string {
 	return "(" + col + " IS NULL OR " + col + " = '' OR julianday(" + col + ") IS NULL OR julianday(" + col + ") > julianday('now'))"
 }
 
+func validAtSQL(alias string) string {
+	if alias != "" {
+		alias += "."
+	}
+	return fmt.Sprintf(`(%[1]svalid_from IS NULL OR %[1]svalid_from = '' OR julianday(%[1]svalid_from) <= julianday(?))
+ AND (%[1]svalid_to IS NULL OR %[1]svalid_to = '' OR julianday(%[1]svalid_to) > julianday(?))`, alias)
+}
+
+func unreplacedSQL(alias string) string {
+	if alias != "" {
+		alias += "."
+	}
+	return "(" + alias + "superseded_by IS NULL OR " + alias + "superseded_by = 0)"
+}
+
 // memoryAuditAction values for audit_log.action.
 const (
 	auditActionCreate  = "create"
@@ -287,7 +302,8 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 	// Only filter by expires_at when querying active items.
 	// Explicit non-active queries (e.g., archived) should return all matching items.
 	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		query += " AND " + notExpiredSQL("")
+		query += " AND " + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("")
+		args = append(args, "now", "now")
 	}
 
 	if projectID != "" {
@@ -627,17 +643,98 @@ func parseTemporalFilters(query string) (ftsQuery string, filters temporalFilter
 	return
 }
 
+type memoryFilter struct {
+	where string
+	args  []any
+}
+
+func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filters temporalFilters) memoryFilter {
+	// Preserve original status to determine if expires_at filter should apply.
+	// The expires_at filter only applies when status is implicitly or explicitly "active".
+	// When status is explicitly non-active (e.g., "archived"), expired items are included.
+	originalStatus := status
+	if status == "" {
+		status = MemoryStatusActive
+	}
+
+	sqlQ := "mi.status = ?"
+	args := []any{status}
+
+	// Only filter by expires_at when querying active items.
+	// Explicit non-active queries (e.g., archived) should return all matching items.
+	if originalStatus == "" || originalStatus == MemoryStatusActive {
+		sqlQ += " AND " + notExpiredSQL("mi")
+		sqlQ += " AND " + unreplacedSQL("mi")
+		if filters.asof == "" {
+			filters.asof = "now"
+		}
+	}
+
+	if projectID != "" {
+		sqlQ += " AND mi.project_id = ?"
+		args = append(args, projectID)
+	}
+	if scope != "" {
+		sqlQ += " AND mi.scope = ?"
+		args = append(args, scope)
+	}
+	if kind != "" {
+		sqlQ += " AND mi.kind = ?"
+		args = append(args, kind)
+	}
+	if domain != "" {
+		sqlQ += " AND mi.domain = ?"
+		args = append(args, domain)
+	}
+
+	// Temporal filters
+	if filters.asof != "" {
+		sqlQ += " AND " + validAtSQL("mi")
+		args = append(args, filters.asof, filters.asof)
+	}
+	if filters.since != "" {
+		sqlQ += " AND julianday(mi.updated_at) >= julianday(?)"
+		args = append(args, filters.since)
+	}
+	if filters.ingestedAsof != "" {
+		sqlQ += " AND julianday(mi.ingested_at) <= julianday(?)"
+		args = append(args, filters.ingestedAsof)
+	}
+	if filters.sessionID != "" {
+		sqlQ += " AND mi.session_id = ?"
+		args = append(args, filters.sessionID)
+	}
+	if filters.file != "" {
+		sqlQ += " AND mi.applies_to_json LIKE ?"
+		args = append(args, "%"+filters.file+"%")
+	}
+	if filters.path != "" {
+		sqlQ += " AND mi.applies_to_json LIKE ?"
+		args = append(args, "%"+filters.path+"%")
+	}
+	if writtenBy != "" {
+		sqlQ += " AND mi.written_by = ?"
+		args = append(args, writtenBy)
+	}
+
+	return memoryFilter{sqlQ, args}
+}
+
 // SearchMemories performs FTS5 search over memory items with kind and recency boosts.
 // By default (status="" or status="active"), it excludes items that have expired
 // (expires_at < now). When status is explicitly set to a non-active value (e.g.,
 // "archived"), expired items ARE included so they remain searchable for explicit queries.
 //
 // Query string can contain temporal operators that are parsed and stripped before FTS:
-//   - asof:<ISO_timestamp> — filter valid_from <= ts <= valid_to
+//   - asof:<ISO_timestamp> — filter valid_from <= ts < valid_to
 //   - since:<ISO_timestamp> — filter updated_at >= ts
 //   - ingested_asof:<ISO_timestamp> — filter ingested_at <= ts
 //   - session:<session_id> — filter session_id = X
 func (s *Store) SearchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy string) ([]MemoryItem, error) {
+	return s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "")
+}
+
+func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string) ([]MemoryItem, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -651,14 +748,10 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 	fallbackTerms := buildFallbackTerms(rawFTSQuery)
 	ftsFallbackQuery := sanitizeFTSOR(strings.Join(fallbackTerms, " "))
 
-	// Preserve original status to determine if expires_at filter should apply.
-	// The expires_at filter only applies when status is implicitly or explicitly "active".
-	// When status is explicitly non-active (e.g., "archived"), expired items are included.
-	originalStatus := status
-	if status == "" {
-		status = MemoryStatusActive
+	if asof != "" {
+		filters.asof = asof
 	}
-
+	filter := searchFilter(projectID, scope, kind, domain, status, writtenBy, filters)
 	outcomeBoostExpr := "1.0"
 	if s.tableExists("memory_outcomes") {
 		outcomeBoostExpr = `max(0.1,
@@ -708,63 +801,8 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 		       AS relevance_score
 		FROM memory_items_fts fts
 		JOIN memory_items mi ON mi.id = fts.rowid
-		WHERE memory_items_fts MATCH ? AND mi.status = ?`
-	args := []any{status}
-
-	// Only filter by expires_at when querying active items.
-	// Explicit non-active queries (e.g., archived) should return all matching items.
-	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		sqlQ += " AND " + notExpiredSQL("mi")
-		sqlQ += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
-	}
-
-	if projectID != "" {
-		sqlQ += " AND mi.project_id = ?"
-		args = append(args, projectID)
-	}
-	if scope != "" {
-		sqlQ += " AND mi.scope = ?"
-		args = append(args, scope)
-	}
-	if kind != "" {
-		sqlQ += " AND mi.kind = ?"
-		args = append(args, kind)
-	}
-	if domain != "" {
-		sqlQ += " AND mi.domain = ?"
-		args = append(args, domain)
-	}
-
-	// Temporal filters
-	if filters.asof != "" {
-		sqlQ += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
-		args = append(args, filters.asof, filters.asof)
-	}
-	if filters.since != "" {
-		sqlQ += " AND julianday(mi.updated_at) >= julianday(?)"
-		args = append(args, filters.since)
-	}
-	if filters.ingestedAsof != "" {
-		sqlQ += " AND julianday(mi.ingested_at) <= julianday(?)"
-		args = append(args, filters.ingestedAsof)
-	}
-	if filters.sessionID != "" {
-		sqlQ += " AND mi.session_id = ?"
-		args = append(args, filters.sessionID)
-	}
-	if filters.file != "" {
-		sqlQ += " AND mi.applies_to_json LIKE ?"
-		args = append(args, "%"+filters.file+"%")
-	}
-	if filters.path != "" {
-		sqlQ += " AND mi.applies_to_json LIKE ?"
-		args = append(args, "%"+filters.path+"%")
-	}
-	if writtenBy != "" {
-		sqlQ += " AND mi.written_by = ?"
-		args = append(args, writtenBy)
-	}
-
+		WHERE memory_items_fts MATCH ? AND ` + filter.where
+	args := filter.args
 	// Order by the pre-computed relevance_score
 	sqlQ += ` ORDER BY relevance_score DESC LIMIT ?`
 	args = append(args, limit)
@@ -881,12 +919,7 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 	if s.hybridEnabled() {
 		qVec, err := s.embedText(ftsQuery)
 		if err == nil {
-			vectorItems, vectorErr := s.vectorSearchMemories(
-				qVec,
-				projectID, scope, kind, domain, status, originalStatus, writtenBy,
-				filters,
-				limit*2,
-			)
+			vectorItems, vectorErr := s.vectorSearchMemories(qVec, filter, limit*2)
 			if vectorErr == nil && len(vectorItems) > 0 {
 				items = s.fuseHybridRRF(items, vectorItems, 60)
 				if len(items) > limit {
@@ -912,7 +945,7 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 	// Reorders candidates using the existing relation graph to improve
 	// multi-hop recall without hot-path LLM calls.
 	if s.cfg.PPRRerank && len(items) > 1 && strings.TrimSpace(query) != "" {
-		items = s.pprRerank(query, items)
+		items = s.pprRerank(query, items, filter)
 	}
 
 	if len(items) > limit {
