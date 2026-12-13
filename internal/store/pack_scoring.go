@@ -102,7 +102,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 	if strings.TrimSpace(p.Task) != "" {
 		var matches []MemoryItem
 		if p.ProjectID != "" {
-			items, err := s.searchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"))
+			items, err := s.searchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false)
 			if err != nil {
 				return nil, fmt.Errorf("search project task: %w", err)
 			}
@@ -113,7 +113,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 				}
 			}
 		}
-		items, err := s.searchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"))
+		items, err := s.searchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false)
 		if err != nil {
 			return nil, fmt.Errorf("search global task: %w", err)
 		}

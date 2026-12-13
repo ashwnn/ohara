@@ -731,11 +731,17 @@ func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filt
 //   - since:<ISO_timestamp> — filter updated_at >= ts
 //   - ingested_asof:<ISO_timestamp> — filter ingested_at <= ts
 //   - session:<session_id> — filter session_id = X
+//
+// When the strict (AND) query matches fewer than limit memories, the result is
+// topped up with partial (OR) matches ranked after every strict match.
 func (s *Store) SearchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy string) ([]MemoryItem, error) {
-	return s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "")
+	return s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "", true)
 }
 
-func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string) ([]MemoryItem, error) {
+// searchMemories is the shared FTS/hybrid search. topUp enables partial-match
+// top-up for explicit search; task-context selection (packs/prime) passes
+// false so its candidate set stays as selective as the strict query.
+func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string, topUp bool) ([]MemoryItem, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -841,85 +847,27 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		return nil, err
 	}
 	var fallbackStrength map[int64]float64
-	if len(items) == 0 && ftsFallbackQuery != "" && ftsFallbackQuery != ftsQuery {
+	canFallback := ftsFallbackQuery != "" && ftsFallbackQuery != ftsQuery
+	if len(items) == 0 && canFallback {
 		fallbackItems, fallbackErr := runFTS(ftsFallbackQuery, max(30, limit*6))
 		if fallbackErr == nil {
-			minTermHits := 1
-			if len(fallbackTerms) >= 12 {
-				minTermHits = 2
-			}
-			type scoredFallback struct {
-				item    MemoryItem
-				overlap int
-				score   float64
-			}
-			scored := make([]scoredFallback, 0, len(fallbackItems))
-			// For small candidate sets (≤ 5), IDF weighting provides negligible
-			// differentiation — use flat overlap to avoid the extra DF pass.
-			useWeighted := len(fallbackItems) > 5 && len(fallbackTerms) > 0
-			if useWeighted {
-				// Single pass: pre-compute lowercased text and term DF.
-				nCandidates := len(fallbackItems)
-				fallbackTexts := make([]string, nCandidates)
-				termDF := make(map[string]int, len(fallbackTerms))
-				for i, item := range fallbackItems {
-					fallbackTexts[i] = strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " "))
-					for _, term := range fallbackTerms {
-						if strings.Contains(fallbackTexts[i], term) {
-							termDF[term]++
-						}
-					}
-				}
-				nCandidatesF := float64(nCandidates)
-				termIDF := make(map[string]float64, len(fallbackTerms))
-				for _, term := range fallbackTerms {
-					termIDF[term] = math.Log(1.0 + nCandidatesF/(1.0+float64(termDF[term])))
-				}
-				for i, item := range fallbackItems {
-					text := fallbackTexts[i]
-					overlap := 0
-					score := 0.0
-					for _, term := range fallbackTerms {
-						if strings.Contains(text, term) {
-							overlap++
-							score += termIDF[term]
-						}
-					}
-					if overlap < minTermHits {
-						continue
-					}
-					scored = append(scored, scoredFallback{item: item, overlap: overlap, score: score})
-				}
-			} else {
-				for _, item := range fallbackItems {
-					overlap := fallbackTermOverlap(item, fallbackTerms)
-					if overlap < minTermHits {
-						continue
-					}
-					scored = append(scored, scoredFallback{item: item, overlap: overlap, score: float64(overlap)})
-				}
-			}
-			sort.SliceStable(scored, func(i, j int) bool {
-				if scored[i].score == scored[j].score {
-					if scored[i].item.RelevanceScore == scored[j].item.RelevanceScore {
-						return scored[i].item.ID < scored[j].item.ID
-					}
-					return scored[i].item.RelevanceScore > scored[j].item.RelevanceScore
-				}
-				return scored[i].score > scored[j].score
-			})
-			items = make([]MemoryItem, 0, len(scored))
-			fallbackStrength = make(map[int64]float64, len(scored))
-			for _, score := range scored {
-				fallbackStrength[score.item.ID] = score.score / scored[0].score
-				items = append(items, score.item)
-			}
+			items, fallbackStrength = rankFallbackCandidates(fallbackItems, fallbackTerms)
 			if len(items) > limit {
 				items = items[:limit]
 			}
 		}
 	}
 
+	// Explicit search is best-effort: a handful of strict (AND) matches must
+	// not hide memories that share most of the query. Collect OR-query
+	// candidates now (same filter, so project/session/expiry/supersession/kind
+	// constraints hold) and append them after every strict or fused result.
+	var topUpItems []MemoryItem
+	if topUp && len(items) > 0 && len(items) < limit && canFallback {
+		topUpItems = s.topUpCandidates(runFTS, ftsFallbackQuery, fallbackTerms, rawFTSQuery, items, limit)
+	}
+
+	fused := false
 	if s.hybridEnabled() {
 		qVec, err := s.embedQuery(s.queryEmbeddingText(rawFTSQuery, ftsQuery))
 		if err == nil {
@@ -929,9 +877,11 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 				if len(items) > limit {
 					items = items[:limit]
 				}
+				fused = true
 			}
 		}
 	}
+	items = appendTopUp(items, topUpItems, limit, fused)
 
 	// Apply RetrievalMinScore threshold if set (> 0).
 	if s.cfg.RetrievalMinScore > 0 && len(items) > 0 {
@@ -956,6 +906,149 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		items = items[:limit]
 	}
 	return items, nil
+}
+
+// topUpCandidates runs the OR form of an explicit search whose strict query
+// matched fewer than limit memories and returns partial matches ranked like
+// the zero-match fallback, excluding the strict matches. Candidates need the
+// same two-term evidence floor that task context uses, so a single shared word
+// never pads the result list.
+func (s *Store) topUpCandidates(runFTS func(string, int) ([]MemoryItem, error), orQuery string, fallbackTerms []string, rawQuery string, strict []MemoryItem, limit int) []MemoryItem {
+	candidates, err := runFTS(orQuery, max(30, limit*6))
+	if err != nil {
+		return nil
+	}
+	ranked, _ := rankFallbackCandidates(candidates, fallbackTerms)
+	terms := queryTerms(rawQuery)
+	minHits := min(2, len(terms))
+	strictIDs := make(map[int64]struct{}, len(strict))
+	for _, item := range strict {
+		strictIDs[item.ID] = struct{}{}
+	}
+	out := make([]MemoryItem, 0, limit)
+	for _, item := range ranked {
+		if len(out) >= limit {
+			break
+		}
+		if _, dup := strictIDs[item.ID]; dup {
+			continue
+		}
+		if matchingTerms(item, terms) < minHits {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// appendTopUp fills items up to limit with top-up candidates not already
+// present, preserving the order of the existing results. After hybrid fusion
+// the existing scores live on the RRF scale, so (rrfScale) each appended item
+// gets the lexical-rank RRF contribution alone, capped just below the
+// previous result so scores keep descending in list order.
+func appendTopUp(items, topUp []MemoryItem, limit int, rrfScale bool) []MemoryItem {
+	if len(topUp) == 0 || len(items) >= limit {
+		return items
+	}
+	seen := make(map[int64]struct{}, len(items))
+	for _, item := range items {
+		seen[item.ID] = struct{}{}
+	}
+	for _, item := range topUp {
+		if len(items) >= limit {
+			break
+		}
+		if _, dup := seen[item.ID]; dup {
+			continue
+		}
+		seen[item.ID] = struct{}{}
+		if rrfScale {
+			item.RelevanceScore = 1.0 / float64(60+len(items)+1)
+			if n := len(items); n > 0 && item.RelevanceScore >= items[n-1].RelevanceScore {
+				item.RelevanceScore = items[n-1].RelevanceScore - 1e-6
+			}
+		}
+		items = append(items, item)
+	}
+	return items
+}
+
+// rankFallbackCandidates scores OR-query candidates by IDF-weighted query-term
+// overlap, drops candidates below the minimum term-hit floor, and returns them
+// best-first together with each candidate's strength relative to the best one
+// (used to scale the lexical bonus during hybrid fusion).
+func rankFallbackCandidates(fallbackItems []MemoryItem, fallbackTerms []string) ([]MemoryItem, map[int64]float64) {
+	minTermHits := 1
+	if len(fallbackTerms) >= 12 {
+		minTermHits = 2
+	}
+	type scoredFallback struct {
+		item    MemoryItem
+		overlap int
+		score   float64
+	}
+	scored := make([]scoredFallback, 0, len(fallbackItems))
+	// For small candidate sets (≤ 5), IDF weighting provides negligible
+	// differentiation — use flat overlap to avoid the extra DF pass.
+	useWeighted := len(fallbackItems) > 5 && len(fallbackTerms) > 0
+	if useWeighted {
+		// Single pass: pre-compute lowercased text and term DF.
+		nCandidates := len(fallbackItems)
+		fallbackTexts := make([]string, nCandidates)
+		termDF := make(map[string]int, len(fallbackTerms))
+		for i, item := range fallbackItems {
+			fallbackTexts[i] = strings.ToLower(item.Title + " " + item.Body + " " + strings.Join(item.Tags, " "))
+			for _, term := range fallbackTerms {
+				if strings.Contains(fallbackTexts[i], term) {
+					termDF[term]++
+				}
+			}
+		}
+		nCandidatesF := float64(nCandidates)
+		termIDF := make(map[string]float64, len(fallbackTerms))
+		for _, term := range fallbackTerms {
+			termIDF[term] = math.Log(1.0 + nCandidatesF/(1.0+float64(termDF[term])))
+		}
+		for i, item := range fallbackItems {
+			text := fallbackTexts[i]
+			overlap := 0
+			score := 0.0
+			for _, term := range fallbackTerms {
+				if strings.Contains(text, term) {
+					overlap++
+					score += termIDF[term]
+				}
+			}
+			if overlap < minTermHits {
+				continue
+			}
+			scored = append(scored, scoredFallback{item: item, overlap: overlap, score: score})
+		}
+	} else {
+		for _, item := range fallbackItems {
+			overlap := fallbackTermOverlap(item, fallbackTerms)
+			if overlap < minTermHits {
+				continue
+			}
+			scored = append(scored, scoredFallback{item: item, overlap: overlap, score: float64(overlap)})
+		}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score == scored[j].score {
+			if scored[i].item.RelevanceScore == scored[j].item.RelevanceScore {
+				return scored[i].item.ID < scored[j].item.ID
+			}
+			return scored[i].item.RelevanceScore > scored[j].item.RelevanceScore
+		}
+		return scored[i].score > scored[j].score
+	})
+	items := make([]MemoryItem, 0, len(scored))
+	strength := make(map[int64]float64, len(scored))
+	for _, score := range scored {
+		strength[score.item.ID] = score.score / scored[0].score
+		items = append(items, score.item)
+	}
+	return items, strength
 }
 
 var ftsFallbackStopWords = map[string]struct{}{
