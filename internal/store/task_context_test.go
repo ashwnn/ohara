@@ -188,6 +188,103 @@ func TestTaskPrimeRenderedCountsAndExplanations(t *testing.T) {
 	}
 }
 
+func TestDerivedFactContextProvenance(t *testing.T) {
+	s := newTestStore(t)
+	s.cfg.RetrievalMode = "fts5"
+	sourceID, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision,
+		Title: "Source decision", Body: "Repository owns storage."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PeekMemory(sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, _, err := s.AddDreamFact(*source, "Repository owns storage.", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := fmt.Sprintf("(derived from #%d)", sourceID)
+	pack, err := s.BuildPack(PackParams{ProjectID: "ledger", BudgetTokens: 800})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pack.Pack, marker) {
+		t.Errorf("pack missing provenance: %+v", pack)
+	}
+	packJSON, err := json.Marshal(pack)
+	if err != nil || !strings.Contains(string(packJSON), fmt.Sprintf(`"derived_from":%d`, sourceID)) {
+		t.Fatalf("pack JSON=%s err=%v", packJSON, err)
+	}
+	fact, err := s.PeekMemory(factID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := formatMemorySectionWithBody(*fact, "Repository"); !strings.Contains(got, marker) {
+		t.Errorf("truncated pack missing provenance: %s", got)
+	}
+	for _, format := range []string{"md", "json", "xml"} {
+		t.Run(format, func(t *testing.T) {
+			text, _, err := s.BuildPrime(PackParams{ProjectID: "ledger", BudgetTokens: 800}, format, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch format {
+			case "md":
+				if !strings.Contains(text, marker) {
+					t.Fatalf("missing provenance: %s", text)
+				}
+			case "json":
+				var result struct {
+					Sections []struct {
+						Items []struct {
+							ID          int64  `json:"id"`
+							DerivedFrom *int64 `json:"derived_from"`
+						} `json:"items"`
+					} `json:"sections"`
+				}
+				if err := json.Unmarshal([]byte(text), &result); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, section := range result.Sections {
+					for _, item := range section.Items {
+						if item.ID == factID {
+							found = item.DerivedFrom != nil && *item.DerivedFrom == sourceID
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("missing JSON provenance: %s", text)
+				}
+			case "xml":
+				var result struct {
+					Sections []struct {
+						Items []struct {
+							ID          int64  `xml:"id,attr"`
+							DerivedFrom *int64 `xml:"derived_from,attr"`
+						} `xml:"memory"`
+					} `xml:"section"`
+				}
+				if err := xml.Unmarshal([]byte(text), &result); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, section := range result.Sections {
+					for _, item := range section.Items {
+						if item.ID == factID {
+							found = item.DerivedFrom != nil && *item.DerivedFrom == sourceID
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("missing XML provenance: %s", text)
+				}
+			}
+		})
+	}
+}
+
 func TestTaskCandidatePassFindsOlderTacticalMemory(t *testing.T) {
 	s := newTestStore(t)
 	s.cfg.RetrievalMode = "fts5"

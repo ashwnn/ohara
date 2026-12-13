@@ -215,6 +215,7 @@ func formatMemorySection(item MemoryItem) string {
 	if item.UtilityWeight > 0 {
 		annotations += fmt.Sprintf(" [weight: %.2f]", item.UtilityWeight)
 	}
+	annotations += derivedFromAnnotation(item)
 	bodyLine := item.Body
 	if token.CountStrict(bodyLine) > 100 {
 		bodyLine = bodyLine + fmt.Sprintf(" [%d tokens]", token.CountStrict(item.Body))
@@ -236,12 +237,20 @@ func formatMemorySectionWithBody(item MemoryItem, body string) string {
 	if item.UtilityWeight > 0 {
 		annotations += fmt.Sprintf(" [weight: %.2f]", item.UtilityWeight)
 	}
+	annotations += derivedFromAnnotation(item)
 	bodyLine := body
 	if token.CountStrict(body) > 100 {
 		bodyLine = body + fmt.Sprintf(" [%d tokens truncated]", token.CountStrict(body))
 	}
 	return fmt.Sprintf("**%s** (%s)%s%s\n%s",
 		item.Title, item.Kind, tags, annotations, bodyLine)
+}
+
+func derivedFromAnnotation(item MemoryItem) string {
+	if item.DerivedFrom == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (derived from #%d)", *item.DerivedFrom)
 }
 
 // joinStrings joins a slice of strings with a separator.
