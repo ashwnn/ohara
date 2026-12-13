@@ -212,6 +212,7 @@ type Report struct {
 	JudgeEnabled       bool               `json:"judge_enabled"`
 	JudgeMeanScore     float64            `json:"judge_mean_score,omitempty"`
 	RetrievalMode      string             `json:"retrieval_mode"`
+	EmbeddedMemories   int                `json:"embedded_memories"`
 }
 
 // QuestionFailure records a failed question with diagnostic info.
@@ -842,6 +843,10 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		return Report{}, err
 	}
 	defer s.Close()
+	var embeddedMemories int
+	if err := s.QueryRow("SELECT COUNT(*) FROM obs_embeddings").Scan(&embeddedMemories); err != nil {
+		return Report{}, fmt.Errorf("count embeddings: %w", err)
+	}
 	seedDuration := time.Since(seedStart)
 	fmt.Fprintf(os.Stderr, "[ohara-bench] seeding complete in %v\n", seedDuration.Round(time.Millisecond))
 	idToKey := invertKeyMap(keyToID)
@@ -1002,6 +1007,7 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		Failures:           sortFailures(failures),
 		JudgeEnabled:       opts.Judge != nil,
 		RetrievalMode:      retrievalMode,
+		EmbeddedMemories:   embeddedMemories,
 	}
 	// Compute mean judge score if enabled.
 	if opts.Judge != nil {
@@ -1046,9 +1052,11 @@ func seedStore(fixture Fixture, mode string, workers int) (*store.Store, map[str
 	cfg.SQLiteCacheSizeKB = 200 * 1024
 	cfg.SQLiteMmapSizeBytes = 512 << 20
 	cfg.SQLiteTempStoreMemory = true
+	cfg.RetrievalMode = "fts5"
 	if strings.EqualFold(mode, "hybrid") {
 		cfg.RetrievalMode = "hybrid"
 		cfg.EmbeddingBackend = "deterministic-test"
+		cfg.EmbeddingDim = 128
 	}
 	s, err := store.New(cfg)
 	if err != nil {
@@ -1078,6 +1086,14 @@ func seedStore(fixture Fixture, mode string, workers int) (*store.Store, map[str
 		s.Close()
 		os.RemoveAll(tmp)
 		return nil, nil, fmt.Errorf("bulk seed facts: %w", err)
+	}
+	if cfg.RetrievalMode == "hybrid" {
+		count, err := s.IndexEmbeddings(ids)
+		if err != nil || count != len(ids) {
+			s.Close()
+			os.RemoveAll(tmp)
+			return nil, nil, fmt.Errorf("index embeddings: indexed %d of %d: %v", count, len(ids), err)
+		}
 	}
 
 	keyToID := make(map[string]int64, totalFacts)

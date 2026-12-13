@@ -42,6 +42,9 @@ func TestRunBenchmark_FTS5(t *testing.T) {
 	if report.OverallMetrics.RecallAt3 < 0.5 {
 		t.Errorf("recall@3 %.3f below threshold 0.50", report.OverallMetrics.RecallAt3)
 	}
+	if report.EmbeddedMemories != 0 {
+		t.Errorf("fts5 embedded %d memories", report.EmbeddedMemories)
+	}
 }
 
 // TestRunBenchmark_Hybrid verifies the hybrid-deterministic benchmark completes.
@@ -63,6 +66,26 @@ func TestRunBenchmark_Hybrid(t *testing.T) {
 	}
 	if report.RetrievalMode != "hybrid" {
 		t.Errorf("expected hybrid mode, got %s", report.RetrievalMode)
+	}
+	fixture, err := LoadFixture("fixture.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := len(conversationsToFacts(fixture.Conversations)); report.EmbeddedMemories == 0 || report.EmbeddedMemories != want {
+		t.Errorf("embedded memories = %d, want %d", report.EmbeddedMemories, want)
+	}
+}
+
+func TestRegressionHybridSeedEmbeddings(t *testing.T) {
+	facts := []FactFixture{{Key: "one", Kind: "decision", Title: "one", Body: "body"}}
+	s, _, err := seedStore(facts, "hybrid", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var count int
+	if err := s.QueryRow("SELECT COUNT(*) FROM obs_embeddings").Scan(&count); err != nil || count != len(facts) {
+		t.Fatalf("embeddings=%d err=%v", count, err)
 	}
 }
 

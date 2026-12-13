@@ -103,6 +103,7 @@ func main() {
 	fmt.Println()
 	fmt.Printf("Fixture: %s\n", report.FixtureDescription)
 	fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	fmt.Printf("Embedded memories: %d\n", report.EmbeddedMemories)
 	fmt.Printf("Probes: %d\n", report.TotalProbes)
 	fmt.Printf("Passed: %d\n", report.PassedProbes)
 	fmt.Printf("Failed: %d\n", report.FailedProbes)

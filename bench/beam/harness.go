@@ -139,20 +139,21 @@ func RunSweep(baseOpts RunOptions, modes []SweepMode) []SweepResult {
 // Report is the full benchmark output.
 type Report struct {
 	FixtureDescription string             `json:"fixture_description"`
-	TotalProbes        int               `json:"total_probes"`
-	PassedProbes       int               `json:"passed_probes"`
-	FailedProbes       int               `json:"failed_probes"`
-	OverallMetrics     Metrics           `json:"overall_metrics"`
+	TotalProbes        int                `json:"total_probes"`
+	PassedProbes       int                `json:"passed_probes"`
+	FailedProbes       int                `json:"failed_probes"`
+	OverallMetrics     Metrics            `json:"overall_metrics"`
 	ProbeTypeMetrics   map[string]Metrics `json:"probe_type_metrics"`
-	Latency            LatencyMetrics    `json:"latency"`
-	CaseResults        []CaseResult      `json:"case_results"`
-	Runtime            time.Duration     `json:"-"`
-	RuntimeMs          float64           `json:"runtime_ms"`
-	Thresholds         ThresholdsFixture `json:"thresholds"`
-	Failures           []ProbeFailure    `json:"failures"`
-	JudgeEnabled       bool              `json:"judge_enabled"`
-	JudgeMeanScore     float64           `json:"judge_mean_score,omitempty"`
-	RetrievalMode      string            `json:"retrieval_mode"`
+	Latency            LatencyMetrics     `json:"latency"`
+	CaseResults        []CaseResult       `json:"case_results"`
+	Runtime            time.Duration      `json:"-"`
+	RuntimeMs          float64            `json:"runtime_ms"`
+	Thresholds         ThresholdsFixture  `json:"thresholds"`
+	Failures           []ProbeFailure     `json:"failures"`
+	JudgeEnabled       bool               `json:"judge_enabled"`
+	JudgeMeanScore     float64            `json:"judge_mean_score,omitempty"`
+	RetrievalMode      string             `json:"retrieval_mode"`
+	EmbeddedMemories   int                `json:"embedded_memories"`
 }
 
 // Metrics holds computed retrieval quality metrics.
@@ -277,6 +278,10 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		return Report{}, err
 	}
 	defer s.Close()
+	var embeddedMemories int
+	if err := s.QueryRow("SELECT COUNT(*) FROM obs_embeddings").Scan(&embeddedMemories); err != nil {
+		return Report{}, fmt.Errorf("count embeddings: %w", err)
+	}
 	seedDuration := time.Since(seedStart)
 	fmt.Fprintf(os.Stderr, "[ohara-bench-beam] seeding complete in %v\n", seedDuration.Round(time.Millisecond))
 	idToKey := invertKeyMap(keyToID)
@@ -422,6 +427,7 @@ func RunBenchmark(opts RunOptions) (Report, error) {
 		Failures:           failures,
 		JudgeEnabled:       opts.Judge != nil,
 		RetrievalMode:      retrievalMode,
+		EmbeddedMemories:   embeddedMemories,
 	}
 	if opts.Judge != nil {
 		var sum float64
@@ -509,9 +515,11 @@ func seedBeamStore(facts []DeriveFact, mode string, workers int, pprRerank bool)
 	cfg.SQLiteCacheSizeKB = 200 * 1024
 	cfg.SQLiteMmapSizeBytes = 512 << 20
 	cfg.SQLiteTempStoreMemory = true
+	cfg.RetrievalMode = "fts5"
 	if strings.EqualFold(mode, "hybrid") {
 		cfg.RetrievalMode = "hybrid"
 		cfg.EmbeddingBackend = "deterministic-test"
+		cfg.EmbeddingDim = 128
 	}
 	s, err := store.New(cfg)
 	if err != nil {
@@ -541,6 +549,14 @@ func seedBeamStore(facts []DeriveFact, mode string, workers int, pprRerank bool)
 		s.Close()
 		os.RemoveAll(tmp)
 		return nil, nil, fmt.Errorf("bulk seed facts: %w", err)
+	}
+	if cfg.RetrievalMode == "hybrid" {
+		count, err := s.IndexEmbeddings(ids)
+		if err != nil || count != len(ids) {
+			s.Close()
+			os.RemoveAll(tmp)
+			return nil, nil, fmt.Errorf("index embeddings: indexed %d of %d: %v", count, len(ids), err)
+		}
 	}
 
 	keyToID := make(map[string]int64, totalFacts)

@@ -75,14 +75,15 @@ imports as 18,460 session "facts" — each a full multi-turn conversation transc
 and 500 questions. This is the accreditation-scale run via
 [bench/run-benchmark-build.sh](bench/run-benchmark-build.sh).
 
-Full 500Q run completed 2026-06-23. Judge: containment (mean score: 0.761). Both
-FTS5 and hybrid-deterministic modes produce identical scores — the deterministic
-embedder used in CI does not call Ollama, so both lanes behave identically.
+Full 500Q run completed 2026-06-23. Judge: containment (mean score: 0.761). The
+hybrid run seeded no embeddings because bulk seeding skipped embedding jobs; the
+vector lane never participated, so that row measured FTS5 only. Seeding is now
+fixed, and the hybrid run needs to be repeated.
 
 | Mode | Recall@1 | Recall@3 | Recall@5 | MRR | nDCG@5 | Pass/500 | Runtime |
 |------|----------|----------|----------|-----|--------|----------|---------|
 | fts5 | 0.096 | 0.142 | 0.172 | 0.121 | 0.115 | 169 | ~2h04m |
-| hybrid-deterministic | 0.096 | 0.142 | 0.172 | 0.121 | 0.115 | 169 | ~1h59m |
+| hybrid-deterministic | invalid (see note) | — | — | — | — | — | — |
 
 Per-category (fts5):
 

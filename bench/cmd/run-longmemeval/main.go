@@ -123,6 +123,7 @@ func main() {
 	fmt.Println()
 	fmt.Printf("Fixture: %s\n", report.FixtureDescription)
 	fmt.Printf("Mode: %s\n", report.RetrievalMode)
+	fmt.Printf("Embedded memories: %d\n", report.EmbeddedMemories)
 	if report.JudgeEnabled {
 		label := judgeLabel(report, *useOllamaJudge, *ollamaModel)
 		fmt.Printf("Judge: %s (mean score: %.3f)\n", label, report.JudgeMeanScore)

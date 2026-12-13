@@ -219,12 +219,12 @@ func TestWithDefaultThresholds(t *testing.T) {
 
 func TestAggToMetricsCalculations(t *testing.T) {
 	agg := &questionAgg{
-		count:  4,
-		passed: 3,
-		hit1:   2,
-		hit3:   3,
-		hit5:   4,
-		rrSum:  2.75,
+		count:   4,
+		passed:  3,
+		hit1:    2,
+		hit3:    3,
+		hit5:    4,
+		rrSum:   2.75,
 		ndcgSum: 2.5,
 	}
 	m := aggToMetrics(agg)
@@ -459,9 +459,29 @@ func TestRunBenchmarkHybridMode(t *testing.T) {
 	if report.RetrievalMode != "hybrid" {
 		t.Errorf("retrieval mode = %q, want hybrid", report.RetrievalMode)
 	}
+	fixture, err := LoadFixture(fixturePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.EmbeddedMemories == 0 || report.EmbeddedMemories != len(fixture.Facts) {
+		t.Errorf("embedded memories = %d, want %d", report.EmbeddedMemories, len(fixture.Facts))
+	}
 	// Hybrid mode should still pass most questions.
 	if report.FailedQuestions > report.TotalQuestions/2 {
 		t.Errorf("too many hybrid failures: %d/%d", report.FailedQuestions, report.TotalQuestions)
+	}
+}
+
+func TestRegressionHybridSeedEmbeddings(t *testing.T) {
+	fixture := Fixture{Facts: []FactFixture{{Key: "one", Kind: "decision", Title: "one", Body: "body"}}}
+	s, _, err := seedStore(fixture, "hybrid", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var count int
+	if err := s.QueryRow("SELECT COUNT(*) FROM obs_embeddings").Scan(&count); err != nil || count != len(fixture.Facts) {
+		t.Fatalf("embeddings=%d err=%v", count, err)
 	}
 }
 
@@ -477,6 +497,9 @@ func TestRunBenchmarkReportIncludesRetrievalMode(t *testing.T) {
 	}
 	if report.RetrievalMode != "fts5" {
 		t.Errorf("default retrieval mode = %q, want fts5", report.RetrievalMode)
+	}
+	if report.EmbeddedMemories != 0 {
+		t.Errorf("fts5 embedded %d memories", report.EmbeddedMemories)
 	}
 }
 
