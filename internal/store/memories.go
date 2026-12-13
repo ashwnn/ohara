@@ -921,7 +921,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 	}
 
 	if s.hybridEnabled() {
-		qVec, err := s.embedText(ftsQuery)
+		qVec, err := s.embedQuery(s.queryEmbeddingText(rawFTSQuery, ftsQuery))
 		if err == nil {
 			vectorItems, vectorErr := s.vectorSearchMemories(qVec, filter, limit*2)
 			if vectorErr == nil && len(vectorItems) > 0 {

@@ -25,6 +25,19 @@ type ollamaEmbeddingResponse struct {
 	Embedding []float32 `json:"embedding"`
 }
 
+// openAIEmbeddingRequest is the OpenAI-compatible /embeddings request body
+// (served by llama.cpp llama-server, vLLM, LM Studio, etc.).
+type openAIEmbeddingRequest struct {
+	Model string `json:"model"`
+	Input string `json:"input"`
+}
+
+type openAIEmbeddingResponse struct {
+	Data []struct {
+		Embedding []float32 `json:"embedding"`
+	} `json:"data"`
+}
+
 type ollamaChatRequest struct {
 	Model    string              `json:"model"`
 	Stream   bool                `json:"stream"`
@@ -67,7 +80,7 @@ func (s *Store) effectiveRetrievalMode() string {
 func (s *Store) hybridBackendAvailable() bool {
 	backend := strings.ToLower(strings.TrimSpace(s.cfg.EmbeddingBackend))
 	switch backend {
-	case "ollama", "deterministic-test", "static-test":
+	case "ollama", "openai", "deterministic-test", "static-test":
 		return true
 	default:
 		if _, ok := registeredEmbedders[backend]; ok {
@@ -141,6 +154,18 @@ func (s *Store) probeHybridAvailability() hybridAvailability {
 		resp.Body.Close()
 		if resp.StatusCode >= 300 {
 			result.Reason = fmt.Sprintf("ollama returned status %d", resp.StatusCode)
+			return result
+		}
+		result.Enabled = true
+		result.EmbeddingsAvailable = true
+		return result
+	case "openai":
+		if strings.TrimSpace(s.cfg.EmbeddingURL) == "" {
+			result.Reason = "embedding URL not configured"
+			return result
+		}
+		if _, err := s.requestOpenAIEmbedding("healthcheck", 3*time.Second); err != nil {
+			result.Reason = fmt.Sprintf("openai embeddings unavailable: %v", err)
 			return result
 		}
 		result.Enabled = true
@@ -248,7 +273,63 @@ func (s *Store) embedText(text string) ([]float32, error) {
 		return s.embedTextOllama(text)
 	}
 
+	if backend == "openai" {
+		return s.requestOpenAIEmbedding(text, 30*time.Second)
+	}
+
 	return nil, fmt.Errorf("unsupported embedding backend %q", s.cfg.EmbeddingBackend)
+}
+
+// embedQuery embeds a search query. It prepends the configured
+// EmbeddingQueryPrefix (instruction-tuned embedders such as Qwen3-Embedding
+// expect queries, but not documents, to carry a task instruction). Documents
+// are embedded through embedText directly and are never prefixed.
+func (s *Store) embedQuery(query string) ([]float32, error) {
+	return s.embedText(s.cfg.EmbeddingQueryPrefix + query)
+}
+
+// queryEmbeddingText picks the query text sent to the embedder. Semantic
+// models behind the "openai" backend get the natural-language query (temporal
+// operators already stripped); legacy backends keep embedding the sanitized
+// FTS form so existing deterministic/ollama behaviour is unchanged.
+func (s *Store) queryEmbeddingText(rawQuery, ftsQuery string) string {
+	if strings.ToLower(strings.TrimSpace(s.cfg.EmbeddingBackend)) == "openai" {
+		if q := strings.TrimSpace(rawQuery); q != "" {
+			return q
+		}
+	}
+	return ftsQuery
+}
+
+// requestOpenAIEmbedding calls an OpenAI-compatible embeddings endpoint at
+// EmbeddingURL + "/embeddings" and returns data[0].embedding.
+func (s *Store) requestOpenAIEmbedding(text string, timeout time.Duration) ([]float32, error) {
+	base := strings.TrimRight(strings.TrimSpace(s.cfg.EmbeddingURL), "/")
+	if base == "" {
+		return nil, fmt.Errorf("openai embeddings: embedding URL not configured")
+	}
+	reqBody, err := json.Marshal(openAIEmbeddingRequest{Model: s.cfg.EmbeddingModel, Input: text})
+	if err != nil {
+		return nil, err
+	}
+	hc := &http.Client{Timeout: timeout}
+	resp, err := hc.Post(base+"/embeddings", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("openai embeddings status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out openAIEmbeddingResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("openai embeddings: decode response: %w", err)
+	}
+	if len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+		return nil, fmt.Errorf("openai embeddings: empty embedding response")
+	}
+	return out.Data[0].Embedding, nil
 }
 
 func (s *Store) embedTextOllama(text string) ([]float32, error) {
