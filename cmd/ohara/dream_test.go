@@ -90,3 +90,30 @@ func TestDreamCLIDispatch(t *testing.T) {
 		t.Fatal("dream command was not dispatched")
 	}
 }
+
+func TestDreamCLIPartialFailureReturnsReport(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.NoJobWorker = true
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMemory(store.AddMemoryParams{ProjectID: "ledger", Kind: store.MemoryKindPattern,
+		Title: "Storage", Body: "Keep SQL inside the repository package."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	var output bytes.Buffer
+	err = executeDream(context.Background(), cfg, []string{"--ops", "cues", "--url", server.URL, "--json"}, &output)
+	var report dream.Report
+	if err == nil || !strings.Contains(err.Error(), "memory_jobs.last_error") ||
+		json.Unmarshal(output.Bytes(), &report) != nil || report.Errors != 1 {
+		t.Fatalf("json=%s report=%+v err=%v", output.String(), report, err)
+	}
+}

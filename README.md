@@ -75,9 +75,13 @@ The model receives the selected memory text, so use a trusted local endpoint.
 `OHARA_DREAM_URL` defaults to `http://localhost:8080/v1`; `OHARA_DREAM_MODEL`
 supplies the model name. Without `--project` all projects are eligible.
 `--limit` caps memories per operation and `--concurrency` defaults to two.
-Cues are search-only; long memories can produce derived facts that should be
+Cues are search-only and are omitted from memory, file-context, pack and
+search HTTP responses; long memories can produce derived facts that should be
 reviewed against their sources. Supersession proposals create relations; add
 `--apply-supersession` to update the replaced memories.
+Failures are counted in the report and retried on the next run; the latest
+failure details are stored in SQLite's `memory_jobs.last_error`. The CLI exits
+nonzero if any operation failed.
 
 ## What the evidence supports
 

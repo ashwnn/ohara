@@ -105,6 +105,54 @@ func TestDreamKeysSearchOnly(t *testing.T) {
 	}
 }
 
+type dreamCaptureEmbedder struct {
+	inputs []string
+}
+
+func (e *dreamCaptureEmbedder) Embed(text string) ([]float32, error) {
+	e.inputs = append(e.inputs, text)
+	return []float32{1, 0, 0, 0}, nil
+}
+
+func TestDreamKeysNeverEmbedded(t *testing.T) {
+	s := dreamTestStore(t)
+	embedder := &dreamCaptureEmbedder{}
+	RegisterEmbedder("dream-capture-test", embedder)
+	t.Cleanup(func() { delete(registeredEmbedders, "dream-capture-test") })
+	s.cfg.RetrievalMode = "hybrid"
+	s.cfg.EmbeddingBackend = "dream-capture-test"
+	s.cfg.EmbeddingDim = 4
+	id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern,
+		Title: "Storage boundary", Body: "Keep SQL in the repository."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDreamKeys(id, "inventedcuetext", 1); err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PeekMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AddDreamFact(*source, "SQL is in the repository.", "inventedfactkeyword"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunJobsOnce(100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IndexEmbeddings([]int64{id}); err != nil {
+		t.Fatal(err)
+	}
+	if len(embedder.inputs) != 3 {
+		t.Fatalf("expected two job embeddings and one manual embedding, got %q", embedder.inputs)
+	}
+	for _, input := range embedder.inputs {
+		if strings.Contains(input, "inventedcuetext") || strings.Contains(input, "inventedfactkeyword") {
+			t.Errorf("search-only cue appeared in embedding: %q", input)
+		}
+	}
+}
+
 func TestDreamProgressAndDerivedFact(t *testing.T) {
 	s := dreamTestStore(t)
 	id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern,

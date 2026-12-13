@@ -99,6 +99,9 @@ func executeDream(ctx context.Context, cfg store.Config, args []string, out io.W
 			return errors.Join(runErr, fmt.Errorf("write dream report: %w", err))
 		}
 	}
+	if runErr == nil && report != nil && report.Errors > 0 {
+		return fmt.Errorf("%d dream error(s); see memory_jobs.last_error for details", report.Errors)
+	}
 	return runErr
 }
 
