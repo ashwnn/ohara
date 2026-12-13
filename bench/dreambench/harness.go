@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
-	"sort"
-	"strconv"
-	"strings"
 	"time"
 
+	"github.com/ashwnn/ohara/bench/dreamreplay"
+	"github.com/ashwnn/ohara/bench/embedenv"
+	"github.com/ashwnn/ohara/internal/dream"
 	"github.com/ashwnn/ohara/internal/store"
 )
 
@@ -18,9 +17,6 @@ const (
 	searchLimit      = 10
 	recallTopK       = 5
 	packBudgetTokens = 400
-
-	defaultEmbeddingBackend = "deterministic-test"
-	defaultEmbeddingDim     = 128
 )
 
 // DefaultFixturePath is the fixture location relative to the repository root.
@@ -37,6 +33,9 @@ type RunOptions struct {
 	// PreRetrieval runs once after seeding and indexing and before any query.
 	// Nil is a no-op.
 	PreRetrieval func(ctx context.Context, s *store.Store) error
+	DreamCapture string
+	DreamReplay  string
+	DreamOptions dream.Options
 }
 
 // Report is the full result of one run.
@@ -58,6 +57,16 @@ type Report struct {
 	QueryMs          float64       `json:"query_ms"`
 	Aggregates       []Aggregate   `json:"aggregates"`
 	Queries          []QueryResult `json:"queries"`
+	Dream            *DreamInfo    `json:"dream,omitempty"`
+}
+
+type DreamInfo struct {
+	Source       string                 `json:"source"`
+	SnapshotPath string                 `json:"snapshot_path"`
+	Report       dream.Report           `json:"report"`
+	Apply        dreamreplay.ApplyStats `json:"apply"`
+	CreatedFacts int                    `json:"created_fact_count"`
+	Indexed      int                    `json:"indexed_count"`
 }
 
 // EmbeddingInfo records the embedding configuration used in hybrid mode.
@@ -66,6 +75,7 @@ type EmbeddingInfo struct {
 	Model            string   `json:"model,omitempty"`
 	Dim              int      `json:"dim,omitempty"`
 	SkippedOverrides []string `json:"skipped_overrides,omitempty"`
+	Label            string   `json:"label,omitempty"`
 }
 
 // QueryResult is the per-query detail row. Metrics that do not apply to the
@@ -123,6 +133,9 @@ func Run(ctx context.Context, opts RunOptions) (Report, error) {
 	if opts.Mode != "fts5" && opts.Mode != "hybrid" {
 		return Report{}, fmt.Errorf("invalid mode %q (want fts5 or hybrid)", opts.Mode)
 	}
+	if opts.DreamCapture != "" && opts.DreamReplay != "" {
+		return Report{}, fmt.Errorf("dream capture and replay are mutually exclusive")
+	}
 	if opts.Split == "" {
 		opts.Split = SplitDev
 	}
@@ -170,9 +183,40 @@ func Run(ctx context.Context, opts RunOptions) (Report, error) {
 	report.SeedMs = msSince(seedStart)
 
 	hookStart := time.Now()
-	if opts.PreRetrieval != nil {
-		if err := opts.PreRetrieval(ctx, s); err != nil {
-			return report, fmt.Errorf("pre-retrieval hook: %w", err)
+	if opts.PreRetrieval != nil || opts.DreamCapture != "" || opts.DreamReplay != "" {
+		if opts.PreRetrieval != nil {
+			if err := opts.PreRetrieval(ctx, s); err != nil {
+				return report, fmt.Errorf("pre-retrieval hook: %w", err)
+			}
+		}
+		if opts.DreamCapture != "" {
+			snap, err := dreamreplay.Capture(ctx, s, opts.DreamOptions, func(item store.MemoryItem) (string, bool) {
+				key, ok := mapper.sourceKeys[item.ID]
+				return key, ok
+			})
+			if err != nil {
+				return report, fmt.Errorf("capture dream: %w", err)
+			}
+			if err := dreamreplay.WriteFile(opts.DreamCapture, snap); err != nil {
+				return report, fmt.Errorf("write dream snapshot: %w", err)
+			}
+			report.Dream = &DreamInfo{Source: "capture", SnapshotPath: opts.DreamCapture, Report: snap.Report,
+				CreatedFacts: snap.Report.FactsCreated}
+		}
+		if opts.DreamReplay != "" {
+			snap, err := dreamreplay.ReadFile(opts.DreamReplay)
+			if err != nil {
+				return report, fmt.Errorf("read dream snapshot: %w", err)
+			}
+			stats, err := dreamreplay.Apply(s, snap, func(key string) (int64, bool) {
+				id, ok := mapper.sourceIDs[key]
+				return id, ok
+			}, opts.DreamOptions.ApplySupersession)
+			if err != nil {
+				return report, fmt.Errorf("replay dream: %w", err)
+			}
+			report.Dream = &DreamInfo{Source: "replay", SnapshotPath: opts.DreamReplay, Report: snap.Report, Apply: stats,
+				CreatedFacts: stats.FactsCreated}
 		}
 		report.HookRan = true
 		created, err := mapper.newIDs(s)
@@ -186,6 +230,9 @@ func Run(ctx context.Context, opts RunOptions) (Report, error) {
 				return report, fmt.Errorf("indexed %d of %d hook memories: %v", n, len(created), err)
 			}
 			report.HookIndexed = n
+		}
+		if report.Dream != nil {
+			report.Dream.Indexed = report.HookIndexed
 		}
 	}
 	report.HookMs = msSince(hookStart)
@@ -206,9 +253,6 @@ func Run(ctx context.Context, opts RunOptions) (Report, error) {
 	return report, nil
 }
 
-// storeConfig builds the store config for mode, applying the
-// OHARA_BENCH_EMBEDDING_* overrides in hybrid mode. Overrides whose Config
-// field does not exist in this build are skipped and reported.
 func storeConfig(dataDir, mode string) (store.Config, EmbeddingInfo) {
 	cfg := store.FallbackConfig(dataDir)
 	cfg.NoJobWorker = true
@@ -217,52 +261,19 @@ func storeConfig(dataDir, mode string) (store.Config, EmbeddingInfo) {
 	if mode != "hybrid" {
 		return cfg, info
 	}
-	cfg.EmbeddingBackend = defaultEmbeddingBackend
-	cfg.EmbeddingDim = defaultEmbeddingDim
-	if v := strings.TrimSpace(os.Getenv("OHARA_BENCH_EMBEDDING_BACKEND")); v != "" {
-		cfg.EmbeddingBackend = v
-	}
-	if v := strings.TrimSpace(os.Getenv("OHARA_BENCH_EMBEDDING_MODEL")); v != "" {
-		cfg.EmbeddingModel = v
-	}
-	if v := strings.TrimSpace(os.Getenv("OHARA_BENCH_EMBEDDING_DIM")); v != "" {
-		if dim, err := strconv.Atoi(v); err == nil && dim > 0 {
-			cfg.EmbeddingDim = dim
-		}
-	}
-	for env, field := range map[string]string{
-		"OHARA_BENCH_EMBEDDING_URL":          "EmbeddingURL",
-		"OHARA_BENCH_EMBEDDING_QUERY_PREFIX": "EmbeddingQueryPrefix",
-	} {
-		v, ok := os.LookupEnv(env)
-		if !ok {
-			continue
-		}
-		if !setStringField(&cfg, field, strings.TrimSpace(v)) {
-			info.SkippedOverrides = append(info.SkippedOverrides, env)
-		}
-	}
-	sort.Strings(info.SkippedOverrides)
+	embedenv.ConfigureHybrid(&cfg)
 	info.Backend = cfg.EmbeddingBackend
 	info.Model = cfg.EmbeddingModel
 	info.Dim = cfg.EmbeddingDim
+	info.Label = embedenv.HybridEmbedderLabel()
 	return cfg, info
-}
-
-// setStringField sets a string field by name, returning false when the
-// field does not exist so overrides for newer Config fields are no-ops.
-func setStringField(cfg *store.Config, name, value string) bool {
-	f := reflect.ValueOf(cfg).Elem().FieldByName(name)
-	if !f.IsValid() || f.Kind() != reflect.String || !f.CanSet() {
-		return false
-	}
-	f.SetString(value)
-	return true
 }
 
 // keyMapper maps retrieved memories back to fixture keys.
 type keyMapper struct {
-	idToKey map[int64]string
+	idToKey    map[int64]string
+	sourceKeys map[int64]string
+	sourceIDs  map[string]int64
 }
 
 // sourceIDFunc is the seam tests use to simulate derived memories.
@@ -271,7 +282,10 @@ var sourceIDFunc = sourceID
 // sourceID returns the id of the memory an item was derived from, or its own
 // id when it is not derived.
 func sourceID(item store.MemoryItem) int64 {
-	return item.ID // once store.MemoryItem has DerivedFrom *int64: if item.DerivedFrom != nil { return *item.DerivedFrom }
+	if item.DerivedFrom != nil {
+		return *item.DerivedFrom
+	}
+	return item.ID
 }
 
 func (m keyMapper) key(item store.MemoryItem) string {
@@ -320,7 +334,7 @@ func (m keyMapper) newIDs(s *store.Store) ([]int64, error) {
 }
 
 func seed(s *store.Store, f Fixture, hybrid bool, report *Report) (keyMapper, error) {
-	m := keyMapper{idToKey: map[int64]string{}}
+	m := keyMapper{idToKey: map[int64]string{}, sourceKeys: map[int64]string{}, sourceIDs: map[string]int64{}}
 	var ids []int64
 	backdate := func(id int64, days int) error {
 		ts := time.Now().UTC().AddDate(0, 0, -days).Format(time.RFC3339)
@@ -351,6 +365,8 @@ func seed(s *store.Store, f Fixture, hybrid bool, report *Report) (keyMapper, er
 			report.ModifiedOnInsert = append(report.ModifiedOnInsert, mem.Key)
 		}
 		m.idToKey[id] = mem.Key
+		m.sourceKeys[id] = mem.Key
+		m.sourceIDs[mem.Key] = id
 		ids = append(ids, id)
 	}
 	report.SeededMemories = len(f.Memories)
@@ -394,8 +410,11 @@ func seed(s *store.Store, f Fixture, hybrid bool, report *Report) (keyMapper, er
 			return m, fmt.Errorf("align noise: %w", err)
 		}
 	}
-	for _, id := range noiseIDs {
+	for i, id := range noiseIDs {
 		m.idToKey[id] = NoiseKey
+		key := fmt.Sprintf("noise:%d", i)
+		m.sourceKeys[id] = key
+		m.sourceIDs[key] = id
 		ids = append(ids, id)
 	}
 	report.NoiseMemories = len(noiseIDs)

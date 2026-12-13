@@ -3,13 +3,64 @@ package dreambench
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ashwnn/ohara/bench/dreamreplay"
+	"github.com/ashwnn/ohara/bench/embedenv"
+	"github.com/ashwnn/ohara/internal/dream"
 	"github.com/ashwnn/ohara/internal/store"
 )
+
+func TestDreamCaptureAndReplayAgree(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		content := `{"questions":["which queue handles events","how are events sent","what is the queue","where do events go"],"keywords":["messages"]}`
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	fixture := tinyFixture(t)
+	snapshot := t.TempDir() + "/snapshot.json"
+	captured, err := Run(context.Background(), RunOptions{FixturePath: fixture, DataDir: t.TempDir(),
+		DreamCapture: snapshot, DreamOptions: dream.Options{BaseURL: server.URL, Ops: []string{"cues"}, Concurrency: 2}})
+	if err != nil || captured.Dream == nil || captured.Dream.Report.CuesWritten != 3 {
+		t.Fatalf("capture dream=%+v err=%v", captured.Dream, err)
+	}
+	replayed, err := Run(context.Background(), RunOptions{FixturePath: fixture, DataDir: t.TempDir(), DreamReplay: snapshot})
+	if err != nil || replayed.Dream == nil || replayed.Dream.Apply.CuesWritten != 3 {
+		t.Fatalf("replay dream=%+v err=%v", replayed.Dream, err)
+	}
+	if !reflect.DeepEqual(captured.Aggregates, replayed.Aggregates) {
+		t.Fatalf("capture=%+v replay=%+v", captured.Aggregates, replayed.Aggregates)
+	}
+}
+
+func TestDreamReplayMapsFactToSource(t *testing.T) {
+	path := t.TempDir() + "/snapshot.json"
+	if err := dreamreplay.WriteFile(path, &dreamreplay.Snapshot{
+		Facts: []dreamreplay.FactEntry{{SourceKey: "a", Text: "which queue for events", Keys: "events queue"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(context.Background(), RunOptions{FixturePath: tinyFixture(t), DataDir: t.TempDir(), DreamReplay: path})
+	if err != nil || report.Dream == nil || report.Dream.CreatedFacts != 1 || len(report.Dream.Apply.FactIDs) != 1 {
+		t.Fatalf("report=%+v err=%v", report.Dream, err)
+	}
+	row := report.Queries[0]
+	if !slices.Contains(row.RankedIDs, report.Dream.Apply.FactIDs[0]) ||
+		!slices.Contains(row.Ranked, "a") || slices.Contains(row.Ranked, UnknownKey) {
+		t.Fatalf("derived fact was not scored as source: %+v", row)
+	}
+}
 
 func TestRunDevSmokeFTS5(t *testing.T) {
 	f := loadRepoFixture(t)
@@ -211,7 +262,8 @@ func TestStoreConfig(t *testing.T) {
 		t.Errorf("fts5 config = %+v info=%+v", cfg, info)
 	}
 	cfg, info = storeConfig(t.TempDir(), "hybrid")
-	if cfg.EmbeddingBackend != defaultEmbeddingBackend || cfg.EmbeddingDim != defaultEmbeddingDim || len(info.SkippedOverrides) != 0 {
+	if cfg.EmbeddingBackend != embedenv.DeterministicBackend || cfg.EmbeddingDim != embedenv.DeterministicDim ||
+		info.Label != embedenv.HybridEmbedderLabel() || len(info.SkippedOverrides) != 0 {
 		t.Errorf("hybrid default config = %+v info=%+v", cfg, info)
 	}
 
@@ -224,29 +276,13 @@ func TestStoreConfig(t *testing.T) {
 	if cfg.EmbeddingBackend != "ollama" || cfg.EmbeddingModel != "nomic-embed-text" || cfg.EmbeddingDim != 768 {
 		t.Errorf("overrides not applied: %+v", cfg)
 	}
-	for env, field := range map[string]string{"OHARA_BENCH_EMBEDDING_URL": "EmbeddingURL", "OHARA_BENCH_EMBEDDING_QUERY_PREFIX": "EmbeddingQueryPrefix"} {
-		probe := store.Config{}
-		exists := setStringField(&probe, field, "x")
-		if skipped := slices.Contains(info.SkippedOverrides, env); skipped == exists {
-			t.Errorf("%s: field exists=%t but skipped=%t", env, exists, skipped)
-		}
+	if cfg.EmbeddingURL != "http://127.0.0.1:1" || cfg.EmbeddingQueryPrefix != "search_query: " ||
+		info.Label != "ollama/nomic-embed-text" {
+		t.Errorf("endpoint, query prefix, or label not applied: cfg=%+v info=%+v", cfg, info)
 	}
 
 	t.Setenv("OHARA_BENCH_EMBEDDING_DIM", "not-a-number")
-	if cfg, _ = storeConfig(t.TempDir(), "hybrid"); cfg.EmbeddingDim != defaultEmbeddingDim {
+	if cfg, _ = storeConfig(t.TempDir(), "hybrid"); cfg.EmbeddingDim != embedenv.DeterministicDim {
 		t.Errorf("invalid dim override applied: %d", cfg.EmbeddingDim)
-	}
-}
-
-func TestSetStringField(t *testing.T) {
-	var cfg store.Config
-	if !setStringField(&cfg, "EmbeddingModel", "m") || cfg.EmbeddingModel != "m" {
-		t.Error("existing string field not set")
-	}
-	if setStringField(&cfg, "NoSuchField", "x") {
-		t.Error("missing field reported as set")
-	}
-	if setStringField(&cfg, "EmbeddingDim", "x") {
-		t.Error("non-string field reported as set")
 	}
 }

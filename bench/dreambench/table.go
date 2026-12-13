@@ -11,7 +11,7 @@ func WriteTable(w io.Writer, r Report) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "DreamBench  fixture=%s  project=%s  mode=%s  split=%s\n", r.Fixture, r.Project, r.Mode, r.Split)
 	if r.Mode == "hybrid" {
-		fmt.Fprintf(&b, "embedding: backend=%s model=%s dim=%d", r.Embedding.Backend, r.Embedding.Model, r.Embedding.Dim)
+		fmt.Fprintf(&b, "embedding: backend=%s model=%s dim=%d label=%s", r.Embedding.Backend, r.Embedding.Model, r.Embedding.Dim, r.Embedding.Label)
 		if len(r.Embedding.SkippedOverrides) > 0 {
 			fmt.Fprintf(&b, " skipped=%s", strings.Join(r.Embedding.SkippedOverrides, ","))
 		}
