@@ -229,7 +229,7 @@ func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string
 		       title, body, tags, source, status, superseded_by, expires_at,
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
-		       ingested_at, written_by, trigger_condition, utility_weight, consolidated_from,
+		       ingested_at, written_by, trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?

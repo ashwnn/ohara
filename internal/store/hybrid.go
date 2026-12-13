@@ -580,7 +580,7 @@ func (s *Store) vectorSearchVec0Memories(
 		             mi.domain, mi.evidence_json, mi.applies_to_json, mi.related_json, mi.classification,
 		             mi.access_count, mi.last_accessed, mi.valid_from, mi.valid_to, mi.superseded_at, mi.session_id, mi.trust_level,
 		             mi.ingested_at, mi.written_by,
-		             mi.trigger_condition, mi.utility_weight, mi.consolidated_from,
+		             mi.trigger_condition, mi.utility_weight, mi.consolidated_from, mi.dream_keys, mi.derived_from,
 		             0 AS relevance_score
 		      FROM memory_items mi
 		      WHERE mi.id IN (`
@@ -666,6 +666,7 @@ func (s *Store) scanMemoryRowShare(rows rowScanner, item *MemoryItem) error {
 		&item.AccessCount, &item.LastAccessed, &item.ValidFrom, &item.ValidTo, &item.SupersededAt, &item.SessionID, &item.TrustLevel,
 		&item.IngestedAt, &item.WrittenBy,
 		&item.TriggerCondition, &item.UtilityWeight, &item.ConsolidatedFrom,
+		&item.DreamKeys, &item.DerivedFrom,
 		&item.RelevanceScore,
 	); err != nil {
 		return err
@@ -706,7 +707,7 @@ func (s *Store) vectorSearchMemories(
 		       mi.domain, mi.evidence_json, mi.applies_to_json, mi.related_json, mi.classification,
 		       mi.access_count, mi.last_accessed, mi.valid_from, mi.valid_to, mi.superseded_at, mi.session_id, mi.trust_level,
 		       mi.ingested_at, mi.written_by,
-		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from,
+		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from, mi.dream_keys, mi.derived_from,
 		       0 AS relevance_score,
 		       oe.embedding
 		FROM obs_embeddings oe
@@ -740,6 +741,7 @@ func (s *Store) vectorSearchMemories(
 			&item.AccessCount, &item.LastAccessed, &item.ValidFrom, &item.ValidTo, &item.SupersededAt, &item.SessionID, &item.TrustLevel,
 			&item.IngestedAt, &item.WrittenBy,
 			&item.TriggerCondition, &item.UtilityWeight, &item.ConsolidatedFrom,
+			&item.DreamKeys, &item.DerivedFrom,
 			&item.RelevanceScore,
 			&embeddingBlob,
 		); err != nil {

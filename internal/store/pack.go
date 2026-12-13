@@ -47,6 +47,7 @@ func renderContextSelection(selection *contextSelection) *PackResult {
 		}
 		item := entry.cand.Item
 		item.Body = entry.body
+		item.DreamKeys = ""
 		result.MemoryItems = append(result.MemoryItems, item)
 		result.ItemCount++
 	}

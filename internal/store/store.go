@@ -244,6 +244,8 @@ type MemoryItem struct {
 	// P3 fields
 	UtilityWeight    float64 `json:"utility_weight,omitempty"`    // RL-influenced weight
 	ConsolidatedFrom string  `json:"consolidated_from,omitempty"` // comma-separated source obs_ids
+	DreamKeys        string  `json:"dream_keys,omitempty"`
+	DerivedFrom      *int64  `json:"derived_from,omitempty"`
 
 	// Computed at query time — not stored
 	RelevanceScore float64 `json:"relevance_score,omitempty"` // FTS composite score (0 for non-search queries)
@@ -553,6 +555,8 @@ type AddMemoryParams struct {
 	UtilityWeight    float64 `json:"utility_weight,omitempty"`
 	ConsolidatedFrom string  `json:"consolidated_from,omitempty"`
 	IdempotencyKey   string  `json:"idempotency_key,omitempty"`
+	dreamKeys        string
+	derivedFrom      *int64
 }
 
 // UpdateMemoryParams holds the parameters for updating a memory item.
@@ -1081,7 +1085,7 @@ func (s *Store) Close() error {
 }
 
 // Current schema version — increment by 1 for each new migration.
-const currentSchemaVersion = 32
+const currentSchemaVersion = 33
 
 func (s *Store) migrate() error {
 	// Bootstrap schema_version table first so we can track applied migrations.
@@ -1855,6 +1859,42 @@ func (s *Store) applyMigration(version int) error {
 			if err := s.addColumnIfNotExists("entities", "last_seen_at", "TEXT"); err != nil {
 				return err
 			}
+		}
+
+	case 33:
+		for _, column := range []struct{ name, definition string }{
+			{"dream_keys", "TEXT NOT NULL DEFAULT ''"},
+			{"dream_version", "INTEGER NOT NULL DEFAULT 0"},
+			{"derived_from", "INTEGER"},
+		} {
+			if err := s.addColumnIfNotExists("memory_items", column.name, column.definition); err != nil {
+				return err
+			}
+		}
+		if err := s.migrateMemFTSDreamKeys(); err != nil {
+			return err
+		}
+		if _, err := s.execHook(s.db, `
+			CREATE TABLE IF NOT EXISTS dream_progress (
+				memory_id INTEGER NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+				op TEXT NOT NULL,
+				prompt_version INTEGER NOT NULL,
+				source_updated_at TEXT NOT NULL,
+				PRIMARY KEY(memory_id, op)
+			);
+			CREATE TABLE IF NOT EXISTS dream_runs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				started_at TEXT NOT NULL,
+				finished_at TEXT NOT NULL,
+				model TEXT NOT NULL,
+				prompt_version TEXT NOT NULL,
+				ops TEXT NOT NULL,
+				processed INTEGER NOT NULL,
+				prompt_tokens INTEGER NOT NULL,
+				completion_tokens INTEGER NOT NULL,
+				errors INTEGER NOT NULL
+			)`); err != nil {
+			return err
 		}
 
 	default:
