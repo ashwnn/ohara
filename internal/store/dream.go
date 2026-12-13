@@ -87,9 +87,9 @@ func (s *Store) ListDreamMemories(op, project string, version, limit int) ([]Mem
 		m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from,
 		m.dream_keys, m.derived_from, 0 AS relevance_score
 		FROM memory_items m LEFT JOIN dream_progress p ON p.memory_id = m.id AND p.op = ?
-		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + `
+		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m") + `
 		AND (p.memory_id IS NULL OR p.prompt_version < ? OR p.source_updated_at <> m.updated_at`
-	args := []any{op, "now", "now", version}
+	args := []any{op, "now", "now", "now", "now", version}
 	if op == "cues" {
 		query += ` OR m.dream_version < ?`
 		args = append(args, version)
@@ -269,9 +269,9 @@ func (s *Store) AddDreamFact(source MemoryItem, text, keys string) (int64, bool,
 	id, err := s.AddMemory(AddMemoryParams{
 		ProjectID: source.ProjectID, SessionID: source.SessionID, Scope: source.Scope,
 		Domain: source.Domain, TrustLevel: source.TrustLevel, Kind: MemoryKindDiscovery,
-		Classification: "tactical", Title: text, Body: text, Source: "dream", WrittenBy: "dream",
+		Classification: source.Classification, Title: text, Body: text, Source: "dream", WrittenBy: "dream",
 		IdempotencyKey: key,
-		dreamKeys:      keys, derivedFrom: &source.ID,
+		dreamKeys:      keys, derivedFrom: &source.ID, dreamExpiresAt: source.ExpiresAt,
 	})
 	if err != nil {
 		if existing, findErr := find(); findErr == nil {

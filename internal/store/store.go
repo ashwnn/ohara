@@ -557,6 +557,7 @@ type AddMemoryParams struct {
 	IdempotencyKey   string  `json:"idempotency_key,omitempty"`
 	dreamKeys        string
 	derivedFrom      *int64
+	dreamExpiresAt   *string
 }
 
 // UpdateMemoryParams holds the parameters for updating a memory item.

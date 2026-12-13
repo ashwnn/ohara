@@ -48,6 +48,18 @@ func unreplacedSQL(alias string) string {
 	return "(" + alias + "superseded_by IS NULL OR " + alias + "superseded_by = 0)"
 }
 
+func derivedSourceEligibleSQL(alias string) string {
+	if alias == "" {
+		alias = "memory_items"
+	}
+	return fmt.Sprintf(`(%[1]s.derived_from IS NULL OR EXISTS (
+		SELECT 1 FROM memory_items dream_source
+		WHERE dream_source.id = %[1]s.derived_from AND dream_source.status = 'active'
+		  AND %[2]s AND %[3]s AND %[4]s
+		  AND (dream_source.superseded_at IS NULL OR dream_source.superseded_at = '')
+	))`, alias, notExpiredSQL("dream_source"), unreplacedSQL("dream_source"), validAtSQL("dream_source"))
+}
+
 // memoryAuditAction values for audit_log.action.
 const (
 	auditActionCreate  = "create"
@@ -167,7 +179,9 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 	// Auto-assign expires_at for discovery and postmortem memory kinds.
 	expiresAt := MemoryExpiresAt(p.Kind)
-	if p.ExpiresAt != "" {
+	if p.derivedFrom != nil {
+		expiresAt = p.dreamExpiresAt
+	} else if p.ExpiresAt != "" {
 		expiresAt = &p.ExpiresAt
 	}
 
@@ -312,6 +326,8 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 		query += " AND " + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("")
 		args = append(args, "now", "now")
 	}
+	query += " AND " + derivedSourceEligibleSQL("")
+	args = append(args, "now", "now")
 
 	if projectID != "" {
 		query += " AND project_id = ?"
@@ -676,6 +692,9 @@ func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filt
 			filters.asof = "now"
 		}
 	}
+	sqlQ += " AND " + derivedSourceEligibleSQL("mi")
+	sourceAsOf := firstNonEmpty(filters.asof, "now")
+	args = append(args, sourceAsOf, sourceAsOf)
 
 	if projectID != "" {
 		sqlQ += " AND mi.project_id = ?"
@@ -1443,9 +1462,10 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) < julianday(?) OR (julianday(updated_at) = julianday(?) AND id < ?)) AND status = 'active'
+		  AND `+derivedSourceEligibleSQL("")+`
 		ORDER BY julianday(updated_at) DESC, id DESC
 		LIMIT ?`,
-		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
+		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, "now", "now", count,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: before query: %w", err)
@@ -1479,9 +1499,10 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) > julianday(?) OR (julianday(updated_at) = julianday(?) AND id > ?)) AND status = 'active'
+		  AND `+derivedSourceEligibleSQL("")+`
 		ORDER BY julianday(updated_at) ASC, id ASC
 		LIMIT ?`,
-		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
+		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, "now", "now", count,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: after query: %w", err)
@@ -1503,8 +1524,8 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 	// Count total in range for context
 	var total int
 	s.db.QueryRow(
-		`SELECT COUNT(*) FROM memory_items WHERE project_id = ? AND status = 'active'`,
-		anchor.ProjectID,
+		`SELECT COUNT(*) FROM memory_items WHERE project_id = ? AND status = 'active' AND `+derivedSourceEligibleSQL(""),
+		anchor.ProjectID, "now", "now",
 	).Scan(&total)
 
 	return &MemoryTimelineResult{
@@ -1598,8 +1619,8 @@ func (s *Store) GetRelated(id int64, relation string) ([]MemoryItem, error) {
 	          0 AS relevance_score
 	          FROM memory_items m
 	          JOIN memory_relations r ON (r.to_obs_id = m.id OR r.from_obs_id = m.id)
-	          WHERE (r.from_obs_id = ? OR r.to_obs_id = ?)`
-	args := []any{id, id}
+	          WHERE (r.from_obs_id = ? OR r.to_obs_id = ?) AND ` + derivedSourceEligibleSQL("m")
+	args := []any{id, id, "now", "now"}
 	if relation != "" {
 		query += ` AND r.relation = ?`
 		args = append(args, relation)
@@ -1646,8 +1667,9 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 		 WHERE lower(e.name) = lower(?)
 		   AND m.status = ?
 		   AND (m.valid_from IS NULL OR m.valid_from = '' OR julianday(m.valid_from) <= julianday(?))
-		   AND (m.valid_to IS NULL OR m.valid_to = '' OR julianday(m.valid_to) > julianday(?))`
-	args := []any{entity, MemoryStatusActive, asofStr, asofStr}
+		   AND (m.valid_to IS NULL OR m.valid_to = '' OR julianday(m.valid_to) > julianday(?))
+		   AND ` + derivedSourceEligibleSQL("m")
+	args := []any{entity, MemoryStatusActive, asofStr, asofStr, asofStr, asofStr}
 	if strings.TrimSpace(project) != "" {
 		query += ` AND e.project_key = ?`
 		args = append(args, project)
@@ -1692,10 +1714,11 @@ func (s *Store) GetLineage(topicKey string) ([]MemoryItem, error) {
 		     WHERE m2.title LIKE ? AND r2.relation = ?
 		   )
 		   AND m.status = ?
+		   AND ` + derivedSourceEligibleSQL("m") + `
 		 ORDER BY m.updated_at DESC`
 
 	pattern := "%" + topicKey + "%"
-	rows, err := s.queryItHook(s.db, query, RelationSupersedes, pattern, RelationSupersedes, MemoryStatusActive)
+	rows, err := s.queryItHook(s.db, query, RelationSupersedes, pattern, RelationSupersedes, MemoryStatusActive, "now", "now")
 	if err != nil {
 		return nil, err
 	}
@@ -1729,9 +1752,10 @@ func (s *Store) GetSupersededBy(obsID int64) ([]MemoryItem, error) {
 		 WHERE r.from_obs_id = ?
 		   AND r.relation = ?
 		   AND m.status = ?
+		   AND ` + derivedSourceEligibleSQL("m") + `
 		 ORDER BY m.updated_at DESC`
 
-	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, MemoryStatusActive)
+	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, MemoryStatusActive, "now", "now")
 	if err != nil {
 		return nil, err
 	}

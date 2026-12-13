@@ -3,10 +3,331 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestDreamFactInheritsSessionIsolation(t *testing.T) {
+	s := dreamTestStore(t)
+	id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindPattern,
+		Title: "Session transcript", Body: "Notes from the current session.", SessionID: "session-a", Classification: "observational"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PeekMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factText = "sessiononlyfact preserves transactional persistence"
+	factID, _, err := s.AddDreamFact(*source, factText, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact, err := s.PeekMemory(factID)
+	if err != nil || fact.Classification != "observational" || fact.SessionID != "session-a" {
+		t.Errorf("derived session classification: %+v, %v", fact, err)
+	}
+	for _, session := range []string{"session-a", "session-b", ""} {
+		t.Run("session="+session, func(t *testing.T) {
+			params := PackParams{ProjectID: "ledger", SessionID: session, BudgetTokens: 800}
+			pack, err := s.BuildPack(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prime, _, err := s.BuildPrime(params, "md", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := session == "session-a"
+			if strings.Contains(pack.Pack, factText) != want || strings.Contains(prime, factText) != want {
+				t.Fatalf("want inclusion=%t, pack=%q, prime=%q", want, pack.Pack, prime)
+			}
+		})
+	}
+}
+
+func TestDreamFactRequiresEligibleSource(t *testing.T) {
+	for _, mode := range []string{"fts5", "hybrid"} {
+		for _, state := range []string{"superseded_by", "superseded_at", "expired", "archived", "forgotten", "invalidated", "not_yet_valid", "missing"} {
+			t.Run(mode+"/"+state, func(t *testing.T) {
+				s := dreamTestStore(t)
+				s.cfg.RetrievalMode = mode
+				s.cfg.EmbeddingBackend = "deterministic-test"
+				s.cfg.EmbeddingDim = 128
+				sourceID, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision,
+					Title: "Source record", Body: "Original transcript."})
+				if err != nil {
+					t.Fatal(err)
+				}
+				source, err := s.PeekMemory(sourceID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const factText = "quartzsourcefact requires transactional storage"
+				factID, _, err := s.AddDreamFact(*source, factText, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "hybrid" {
+					if n, err := s.IndexEmbeddings([]int64{sourceID, factID}); err != nil || n != 2 {
+						t.Fatalf("index embeddings: n=%d err=%v", n, err)
+					}
+				}
+				params := PackParams{ProjectID: "ledger", BudgetTokens: 800}
+				assertVisible := func(want bool) {
+					t.Helper()
+					for _, query := range []string{"quartzsourcefact", "quartzsourcefact missingterm"} {
+						items, err := s.SearchMemories(query, "ledger", "", "", "", "", 20, "")
+						if err != nil {
+							t.Fatal(err)
+						}
+						found := false
+						for _, item := range items {
+							found = found || item.ID == factID
+						}
+						if found != want {
+							t.Errorf("query=%q: fact present=%t, want %t", query, found, want)
+						}
+					}
+					for _, task := range []string{"", "quartzsourcefact"} {
+						params.Task = task
+						pack, err := s.BuildPack(params)
+						if err != nil {
+							t.Fatal(err)
+						}
+						prime, _, err := s.BuildPrime(params, "md", false)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if strings.Contains(pack.Pack, factText) != want || strings.Contains(prime, factText) != want {
+							t.Errorf("task=%q: want fact visible=%t; pack=%q prime=%q", task, want, pack.Pack, prime)
+						}
+					}
+					if mode == "hybrid" {
+						embedding, err := s.embedText("quartzsourcefact")
+						if err != nil {
+							t.Fatal(err)
+						}
+						filter := searchFilter("ledger", "", "", "", MemoryStatusActive, "", temporalFilters{})
+						items, err := s.vectorSearchMemories(embedding, filter, 20)
+						if err != nil {
+							t.Fatal(err)
+						}
+						found := false
+						for _, item := range items {
+							found = found || item.ID == factID
+						}
+						if found != want {
+							t.Errorf("brute-force vector: fact present=%t, want %t", found, want)
+						}
+					}
+				}
+				assertVisible(true)
+				switch state {
+				case "superseded_by":
+					replacement, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision, Title: "Replacement", Body: "New note."})
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = s.UpdateMemory(sourceID, UpdateMemoryParams{SupersededBy: &replacement})
+					if err != nil {
+						t.Fatal(err)
+					}
+				case "superseded_at":
+					_, err = s.db.Exec(`UPDATE memory_items SET superseded_at = '2000-01-01T00:00:00Z' WHERE id = ?`, sourceID)
+				case "expired":
+					_, err = s.db.Exec(`UPDATE memory_items SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?`, sourceID)
+				case "archived":
+					archived := MemoryStatusArchived
+					_, err = s.UpdateMemory(sourceID, UpdateMemoryParams{Status: &archived})
+				case "forgotten":
+					err = s.ForgetMemory(sourceID, "superseded source", "agent")
+				case "invalidated":
+					_, err = s.db.Exec(`UPDATE memory_items SET valid_to = '2000-01-01T00:00:00Z' WHERE id = ?`, sourceID)
+				case "not_yet_valid":
+					_, err = s.db.Exec(`UPDATE memory_items SET valid_from = '2999-01-01T00:00:00Z' WHERE id = ?`, sourceID)
+				case "missing":
+					for _, table := range []string{"memory_revisions", "memory_jobs", "obs_embeddings"} {
+						column := "memory_id"
+						if table == "obs_embeddings" {
+							column = "obs_id"
+						}
+						if _, err := s.db.Exec(`DELETE FROM `+table+` WHERE `+column+` = ?`, sourceID); err != nil {
+							t.Fatal(err)
+						}
+					}
+					_, err = s.db.Exec(`DELETE FROM memory_items WHERE id = ?`, sourceID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertVisible(false)
+				filter := searchFilter("ledger", "", "", "", MemoryStatusActive, "", temporalFilters{})
+				fetched, err := s.fetchMemoryItems([]int64{factID}, filter)
+				if err != nil || len(fetched) != 0 {
+					t.Errorf("PPR fetch returned ineligible fact: %+v, %v", fetched, err)
+				}
+				fact, err := s.PeekMemory(factID)
+				if err != nil || fact.Status != MemoryStatusActive {
+					t.Errorf("source change must not mutate fact: %+v, %v", fact, err)
+				}
+				if mode == "hybrid" && state == "archived" {
+					queryIt := s.hooks.queryIt
+					s.hooks.queryIt = func(db queryer, query string, args ...any) (rowScanner, error) {
+						if strings.Contains(query, "FROM observation_embeddings_vec v") {
+							rows, err := db.Query(`SELECT ? AS rowid, 0.1 AS distance`, factID)
+							if err != nil {
+								return nil, err
+							}
+							return sqlRowScanner{rows: rows}, nil
+						}
+						return queryIt(db, query, args...)
+					}
+					vecItems, err := s.vectorSearchVec0Memories(make([]float32, 768), filter, 10)
+					if err != nil || len(vecItems) != 0 {
+						t.Errorf("vec0 fetch returned ineligible fact: %+v, %v", vecItems, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDreamFactInheritsSourceExpiry(t *testing.T) {
+	for _, expiry := range []string{"", "2999-01-01T00:00:00Z"} {
+		t.Run(fmt.Sprintf("expiry=%q", expiry), func(t *testing.T) {
+			s := dreamTestStore(t)
+			id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision,
+				Title: "Source", Body: "Source body", ExpiresAt: expiry})
+			if err != nil {
+				t.Fatal(err)
+			}
+			source, err := s.PeekMemory(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			factID, _, err := s.AddDreamFact(*source, "Source body fact", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			fact, err := s.PeekMemory(factID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (source.ExpiresAt == nil) != (fact.ExpiresAt == nil) ||
+				(source.ExpiresAt != nil && *source.ExpiresAt != *fact.ExpiresAt) {
+				t.Fatalf("source expiry=%v fact expiry=%v", source.ExpiresAt, fact.ExpiresAt)
+			}
+		})
+	}
+}
+
+func TestDreamFactSourceAsOf(t *testing.T) {
+	s := dreamTestStore(t)
+	id, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision,
+		Title: "Source", Body: "Source body."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PeekMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, _, err := s.AddDreamFact(*source, "historicalfact on storage", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(`UPDATE memory_items SET valid_to = '2020-01-01T00:00:00Z' WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	const asof = "2019-01-01T00:00:00Z"
+	items, err := s.SearchMemories("historicalfact asof:"+asof, "ledger", "", "", "", "", 10, "")
+	if err != nil || len(items) != 1 || items[0].ID != factID {
+		t.Fatalf("historical search: %+v err=%v", items, err)
+	}
+	pack, err := s.BuildPack(PackParams{ProjectID: "ledger", Task: "historicalfact", Asof: asof})
+	if err != nil || !strings.Contains(pack.Pack, "historicalfact") {
+		t.Fatalf("historical pack: %+v err=%v", pack, err)
+	}
+}
+
+func TestDreamFactIneligibleInOtherContexts(t *testing.T) {
+	s := dreamTestStore(t)
+	sourceID, err := s.AddMemory(AddMemoryParams{ProjectID: "ledger", Kind: MemoryKindDecision,
+		Title: "Storage source", Body: "Source body."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := s.PeekMemory(sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, _, err := s.AddDreamFact(*source, "repository.go stores invoices.", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entityID, err := s.UpsertEntity("repository", "component", "ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LinkMemoryEntity(factID, entityID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddRelation(sourceID, factID, RelationSupersedes); err != nil {
+		t.Fatal(err)
+	}
+	assertFound := func(want bool) {
+		t.Helper()
+		lists := map[string]func() ([]MemoryItem, error){
+			"list":    func() ([]MemoryItem, error) { return s.GetMemories("ledger", "", "", "", 20) },
+			"file":    func() ([]MemoryItem, error) { return s.FileHistory("repository.go", "ledger", 20) },
+			"graph":   func() ([]MemoryItem, error) { return s.GraphContext("ledger", "repository", 20) },
+			"related": func() ([]MemoryItem, error) { return s.GetRelated(sourceID, RelationSupersedes) },
+			"temporal": func() ([]MemoryItem, error) {
+				return s.GetTemporalState("repository", time.Now().UTC().Format(time.RFC3339Nano), "ledger")
+			},
+			"lineage":    func() ([]MemoryItem, error) { return s.GetLineage("Storage source") },
+			"superseded": func() ([]MemoryItem, error) { return s.GetSupersededBy(sourceID) },
+		}
+		for name, query := range lists {
+			items, err := query()
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+				continue
+			}
+			found := false
+			for _, item := range items {
+				found = found || item.ID == factID
+			}
+			if found != want {
+				t.Errorf("%s: fact present=%t, want %t", name, found, want)
+			}
+		}
+		timeline, err := s.MemoryTimeline(sourceID, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, item := range append(timeline.Before, timeline.After...) {
+			found = found || item.ID == factID
+		}
+		if found != want {
+			t.Errorf("timeline: fact present=%t, want %t", found, want)
+		}
+	}
+	assertFound(true)
+	archived := MemoryStatusArchived
+	if _, err := s.UpdateMemory(sourceID, UpdateMemoryParams{Status: &archived}); err != nil {
+		t.Fatal(err)
+	}
+	assertFound(false)
+	fact, err := s.PeekMemory(factID)
+	if err != nil || fact.Status != MemoryStatusActive {
+		t.Fatalf("source change must not mutate derived fact: %+v err=%v", fact, err)
+	}
+}
 
 func dreamTestStore(t *testing.T) *Store {
 	t.Helper()

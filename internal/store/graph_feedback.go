@@ -152,8 +152,8 @@ func (s *Store) GraphContext(project, entity string, limit int) ([]MemoryItem, e
 		FROM entities e
 		JOIN obs_entities oe ON oe.entity_id = e.id
 		JOIN memory_items m ON m.id = oe.obs_id
-		WHERE m.status = ?`
-	args := []any{MemoryStatusActive}
+		WHERE m.status = ? AND ` + derivedSourceEligibleSQL("m")
+	args := []any{MemoryStatusActive, "now", "now"}
 	if project != "" {
 		q += ` AND e.project_key = ?`
 		args = append(args, project)
