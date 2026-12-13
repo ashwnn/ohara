@@ -489,7 +489,7 @@ func MemoryExpiresAt(kind string) *string {
 type PackResult struct {
 	Pack         string             `json:"pack"`
 	TokenCount   int                `json:"token_count"`
-	Truncated    bool               `json:"truncated"`
+	Truncated    bool               `json:"truncated"` // an item was truncated or excluded for budget
 	ItemCount    int                `json:"item_count"`
 	MemoryItems  []MemoryItem       `json:"memory_items,omitempty"`
 	Explain      []PackExplainEntry `json:"explain,omitempty"`
@@ -512,12 +512,18 @@ type PackExplainEntry struct {
 
 // PackParams holds the parameters for building a context pack.
 type PackParams struct {
-	ProjectID    string `json:"project_id"`
-	SessionID    string `json:"session_id,omitempty"`
-	BudgetTokens int    `json:"budget_tokens"`
-	Domain       string `json:"domain,omitempty"`
-	Asof         string `json:"asof,omitempty"`
-	Explain      bool   `json:"explain,omitempty"`
+	ProjectID       string   `json:"project_id"`
+	SessionID       string   `json:"session_id,omitempty"`
+	BudgetTokens    int      `json:"budget_tokens"`
+	Domain          string   `json:"domain,omitempty"`
+	Asof            string   `json:"asof,omitempty"`
+	Task            string   `json:"task,omitempty"`
+	Explain         bool     `json:"explain,omitempty"`
+	Kinds           []string `json:"kinds,omitempty"`
+	Files           []string `json:"files,omitempty"`
+	LowTrust        bool     `json:"-"`
+	MaxBudgetTokens int      `json:"-"`
+	taskRanks       map[int64]int
 }
 
 // AddMemoryParams holds the parameters for creating a new memory item.
@@ -652,7 +658,7 @@ func DefaultConfig() (Config, error) {
 		MaxContextResults: 20,
 		MaxSearchResults:  20,
 		DedupeWindow:      15 * time.Minute,
-		RetrievalMode:     "fts5",
+		RetrievalMode:     "auto",
 		RetrievalAutoMode: "auto",
 		RetrievalMinScore: 0.0,
 		EmbeddingBackend:  "ollama",
@@ -796,7 +802,7 @@ func FallbackConfig(dataDir string) Config {
 		MaxContextResults: 20,
 		MaxSearchResults:  20,
 		DedupeWindow:      15 * time.Minute,
-		RetrievalMode:     "fts5",
+		RetrievalMode:     "auto",
 		RetrievalAutoMode: "auto",
 		RetrievalMinScore: 0.0,
 		EmbeddingBackend:  "ollama",
@@ -811,13 +817,16 @@ func FallbackConfig(dataDir string) Config {
 }
 
 type Store struct {
-	db       *sql.DB
-	cfg      Config
-	hooks    storeHooks
-	jobsStop chan struct{}
-	jobsDone chan struct{}
-	closeMu  sync.Mutex
-	closed   bool
+	db             *sql.DB
+	cfg            Config
+	hooks          storeHooks
+	jobsStop       chan struct{}
+	jobsDone       chan struct{}
+	closeMu        sync.Mutex
+	closed         bool
+	availabilityMu sync.Mutex
+	availability   hybridAvailability
+	availabilityAt time.Time
 }
 
 type execer interface {
@@ -944,7 +953,7 @@ func (s *Store) commitHook(tx *sql.Tx) error {
 	return tx.Commit()
 }
 
-func New(cfg Config) (*Store, error) {
+func New(cfg Config) (_ *Store, retErr error) {
 	// Apply scoring defaults for any zero-valued weights.
 	applyScoringDefaults(&cfg.Scoring)
 
@@ -960,6 +969,13 @@ func New(cfg Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ohara: open database: %w", err)
 	}
+	defer func() {
+		if retErr != nil {
+			if err := db.Close(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("ohara: close database: %w", err))
+			}
+		}
+	}()
 	if cfg.MaxOpenConns > 0 {
 		db.SetMaxOpenConns(cfg.MaxOpenConns)
 		db.SetMaxIdleConns(cfg.MaxOpenConns)

@@ -5192,7 +5192,7 @@ func TestAsOfRetrievalExcludesInvalidatedMemory(t *testing.T) {
 
 	// Search with asof: now should NOT return the invalidated memory
 	// because valid_to < now.
-	now := time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	results, err := s.SearchMemories("asof:"+now+" PostgreSQL", "ohara", "", "", "", MemoryStatusActive, 10, "")
 	if err != nil {
 		t.Fatalf("SearchMemories with asof: %v", err)

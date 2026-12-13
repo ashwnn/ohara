@@ -52,7 +52,7 @@ type RuntimeConfig struct {
 	// report a conflict. Only applies when ConflictEnabled is true.
 	// Default: 0.6.
 	ConflictThreshold float64
-	// RetrievalMode controls search strategy: "fts5" (default), "hybrid", or "embedding".
+	// RetrievalMode controls search strategy: "auto" (default), "fts5", "hybrid", or "embedding".
 	RetrievalMode string
 	// EmbeddingBackend is the embedding provider: "ollama" (default).
 	EmbeddingBackend string
@@ -189,7 +189,7 @@ func Default() RuntimeConfig {
 		MaxBudgetTokens:     800,
 		ConflictEnabled:     true,
 		ConflictThreshold:   0.6,
-		RetrievalMode:       "fts5",
+		RetrievalMode:       "auto",
 		EmbeddingBackend:    "ollama",
 		EmbeddingModel:      "nomic-embed-text",
 		EmbeddingDim:        768,

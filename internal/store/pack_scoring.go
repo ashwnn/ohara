@@ -21,6 +21,7 @@ type scoredPackCandidate struct {
 	Score         float64
 	TokenEstimate int
 	Components    map[string]float64
+	Outcomes      struct{ Success, Failure, Unknown int }
 }
 
 func (c scoredPackCandidate) Explain(included bool, reason string) PackExplainEntry {
@@ -38,33 +39,108 @@ func (c scoredPackCandidate) Explain(included bool, reason string) PackExplainEn
 	}
 }
 
-func (s *Store) collectPackCandidates(p PackParams) ([]MemoryItem, error) {
+func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 	merged := map[int64]MemoryItem{}
 
-	globalItems, err := s.GetMemories("", MemoryScopeGlobal, "", MemoryStatusActive, packGlobalCandidateLimit)
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range filterPackItems(globalItems, p.Domain, p.Asof) {
-		merged[item.ID] = item
-	}
-
+	scopes := []struct {
+		scope string
+		limit int
+	}{{MemoryScopeGlobal, packGlobalCandidateLimit}}
 	if p.ProjectID != "" {
-		projectItems, err := s.GetMemories(p.ProjectID, MemoryScopeProject, "", MemoryStatusActive, packProjectCandidateLimit)
-		if err != nil {
-			return nil, err
+		scopes = append(scopes, struct {
+			scope string
+			limit int
+		}{MemoryScopeProject, packProjectCandidateLimit})
+	}
+	for _, scope := range scopes {
+		passes := []struct {
+			filter string
+			args   []any
+			limit  int
+		}{
+			{"", nil, scope.limit},
+			{" AND (classification = 'foundational' OR kind IN ('identity','decision','procedure'))", nil, 200},
 		}
-		for _, item := range filterPackItems(projectItems, p.Domain, p.Asof) {
-			merged[item.ID] = item
+		if len(p.Files) > 0 {
+			parts := make([]string, 0, len(p.Files))
+			args := make([]any, 0, len(p.Files))
+			for _, hint := range p.Files {
+				if hint != "" {
+					parts = append(parts, "applies_to_json LIKE ?")
+					args = append(args, "%"+hint+"%")
+				}
+			}
+			if len(parts) > 0 {
+				passes = append(passes, struct {
+					filter string
+					args   []any
+					limit  int
+				}{" AND (" + strings.Join(parts, " OR ") + ")", args, 60})
+			}
+		}
+		for _, pass := range passes {
+			items, err := s.queryPackCandidates(*p, scope.scope, "", pass.filter, pass.args, pass.limit)
+			if err != nil {
+				return nil, err
+			}
+			for _, item := range filterPackItems(items, "", p.Asof) {
+				merged[item.ID] = item
+			}
 		}
 	}
 
 	if p.SessionID != "" {
-		sessionItems, err := s.getSessionPackItems(p.ProjectID, p.SessionID, packSessionCandidateLimit)
+		sessionItems, err := s.queryPackCandidates(*p, "", p.SessionID, "", nil, packSessionCandidateLimit)
 		if err != nil {
 			return nil, err
 		}
 		for _, item := range filterPackItems(sessionItems, p.Domain, p.Asof) {
+			merged[item.ID] = item
+		}
+	}
+
+	if strings.TrimSpace(p.Task) != "" {
+		var matches []MemoryItem
+		if p.ProjectID != "" {
+			items, err := s.SearchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "")
+			if err != nil {
+				return nil, fmt.Errorf("search project task: %w", err)
+			}
+			projectID, _ := NormalizeProject(p.ProjectID)
+			for _, item := range items {
+				if item.ProjectID == projectID && taskCandidateEligible(item, *p) {
+					matches = append(matches, item)
+				}
+			}
+		}
+		items, err := s.SearchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "")
+		if err != nil {
+			return nil, fmt.Errorf("search global task: %w", err)
+		}
+		for _, item := range items {
+			if item.Scope == MemoryScopeGlobal && taskCandidateEligible(item, *p) {
+				matches = append(matches, item)
+			}
+		}
+		activeIDs, err := s.activeTaskCandidateIDs(matches)
+		if err != nil {
+			return nil, fmt.Errorf("filter task candidates: %w", err)
+		}
+		sort.SliceStable(matches, func(i, j int) bool {
+			if matches[i].RelevanceScore == matches[j].RelevanceScore {
+				return matches[i].ID < matches[j].ID
+			}
+			return matches[i].RelevanceScore > matches[j].RelevanceScore
+		})
+		p.taskRanks = make(map[int64]int, len(matches))
+		for _, item := range matches {
+			if !activeIDs[item.ID] {
+				continue
+			}
+			if _, ok := p.taskRanks[item.ID]; ok {
+				continue
+			}
+			p.taskRanks[item.ID] = len(p.taskRanks)
 			merged[item.ID] = item
 		}
 	}
@@ -79,14 +155,51 @@ func (s *Store) collectPackCandidates(p PackParams) ([]MemoryItem, error) {
 	return out, nil
 }
 
-func (s *Store) getSessionPackItems(projectID, sessionID string, limit int) ([]MemoryItem, error) {
-	if strings.TrimSpace(sessionID) == "" {
-		return nil, nil
+func taskCandidateEligible(item MemoryItem, p PackParams) bool {
+	if item.Status != MemoryStatusActive || (item.SupersededBy != nil && *item.SupersededBy != 0) || (p.Domain != "" && item.Domain != p.Domain) {
+		return false
 	}
-	if limit <= 0 {
-		limit = packSessionCandidateLimit
+	if p.Asof != "" && !memoryActiveAsOf(item, p.Asof) {
+		return false
 	}
+	if len(p.Kinds) > 0 {
+		for _, kind := range p.Kinds {
+			if item.Kind == kind {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
 
+func (s *Store) activeTaskCandidateIDs(items []MemoryItem) (map[int64]bool, error) {
+	active := make(map[int64]bool, len(items))
+	if len(items) == 0 {
+		return active, nil
+	}
+	args := make([]any, 0, len(items))
+	for _, item := range items {
+		args = append(args, item.ID)
+	}
+	query := `SELECT id FROM memory_items WHERE status = 'active' AND (superseded_by IS NULL OR superseded_by = 0) AND ` +
+		notExpiredSQL("") + ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + `)`
+	rows, err := s.queryItHook(s.db, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		active[id] = true
+	}
+	return active, rows.Err()
+}
+
+func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string, extraArgs []any, limit int) ([]MemoryItem, error) {
 	query := `SELECT id, created_at, updated_at, project_id, actor_id, kind, scope,
 		       title, body, tags, source, status, superseded_by, expires_at,
 		       domain, evidence_json, applies_to_json, related_json, classification,
@@ -95,13 +208,33 @@ func (s *Store) getSessionPackItems(projectID, sessionID string, limit int) ([]M
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
-		  AND session_id = ?
-		  AND (expires_at IS NULL OR expires_at = '' OR expires_at > strftime('%Y-%m-%dT%H:%M:%f','now'))`
-	args := []any{MemoryStatusActive, sessionID}
-	if strings.TrimSpace(projectID) != "" {
+		  AND ` + notExpiredSQL("")
+	args := []any{MemoryStatusActive}
+	if scope != "" {
+		query += ` AND scope = ?`
+		args = append(args, scope)
+	}
+	if sessionID != "" {
+		query += ` AND session_id = ?`
+		args = append(args, sessionID)
+	}
+	if p.ProjectID != "" && (scope == MemoryScopeProject || sessionID != "") {
+		projectID, _ := NormalizeProject(p.ProjectID)
 		query += ` AND project_id = ?`
 		args = append(args, projectID)
 	}
+	if p.Domain != "" {
+		query += ` AND domain = ?`
+		args = append(args, p.Domain)
+	}
+	if len(p.Kinds) > 0 {
+		query += ` AND kind IN (` + strings.TrimSuffix(strings.Repeat("?,", len(p.Kinds)), ",") + `)`
+		for _, kind := range p.Kinds {
+			args = append(args, kind)
+		}
+	}
+	query += extra
+	args = append(args, extraArgs...)
 	query += ` ORDER BY updated_at DESC LIMIT ?`
 	args = append(args, limit)
 
@@ -131,16 +264,26 @@ func (s *Store) scorePackCandidates(items []MemoryItem, p PackParams) ([]scoredP
 	if err != nil {
 		return nil, err
 	}
+	outcomes, err := s.GetMemoryOutcomesCountBatch(ids)
+	if err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	scored := make([]scoredPackCandidate, 0, len(items))
 	for _, item := range items {
 		score, components := scorePackItem(item, p, structuralWeight[item.ID], relationWeight[item.ID], now)
+		counts := outcomes[item.ID]
+		outcomeWeight := clamp(0.03*float64(counts.Success)-0.05*float64(counts.Failure), -0.15, 0.12)
+		components["outcome_weight"] = outcomeWeight
+		score += outcomeWeight
+		components["final_score"] = score
 		scored = append(scored, scoredPackCandidate{
 			Item:          item,
 			Score:         score,
 			TokenEstimate: token.Count(formatMemorySection(item)),
 			Components:    components,
+			Outcomes:      counts,
 		})
 	}
 
@@ -175,6 +318,9 @@ func scorePackItem(item MemoryItem, p PackParams, entityWeight, relationWeight f
 		"superseded_penalty":     0,
 		"expiry_penalty":         0,
 		"low_trust_penalty":      0,
+		"file_relevance":         0,
+		"task_relevance":         0,
+		"outcome_weight":         0,
 		"final_score":            0,
 	}
 
@@ -196,6 +342,19 @@ func scorePackItem(item MemoryItem, p PackParams, entityWeight, relationWeight f
 			components["domain_relevance"] = 0.16
 		} else if item.Domain != "" {
 			components["domain_relevance"] = -0.06
+		}
+	}
+	for _, hint := range p.Files {
+		if hint != "" && strings.Contains(item.AppliesToJSON, hint) {
+			components["file_relevance"] = 0.18
+			break
+		}
+	}
+	if strings.TrimSpace(p.Task) != "" {
+		if rank, ok := p.taskRanks[item.ID]; ok {
+			components["task_relevance"] = 0.30 * 10 / (10 + float64(rank))
+		} else if item.Classification != "foundational" {
+			components["task_relevance"] = -0.06
 		}
 	}
 
@@ -271,7 +430,7 @@ func packClassificationWeight(classification string) float64 {
 func packUsageWeight(item MemoryItem, now time.Time) float64 {
 	weight := math.Log1p(float64(item.AccessCount)) * 0.015
 	if item.LastAccessed != nil {
-		if ts, ok := parsePackTime(*item.LastAccessed); ok {
+		if ts, ok := parseDBTime(*item.LastAccessed); ok {
 			age := now.Sub(ts)
 			if age <= 14*24*time.Hour {
 				weight += 0.03
@@ -284,7 +443,7 @@ func packUsageWeight(item MemoryItem, now time.Time) float64 {
 }
 
 func packRecencyBoost(updatedAt string, now time.Time) float64 {
-	ts, ok := parsePackTime(updatedAt)
+	ts, ok := parseDBTime(updatedAt)
 	if !ok {
 		return 0
 	}
@@ -302,7 +461,7 @@ func packRecencyBoost(updatedAt string, now time.Time) float64 {
 }
 
 func packStalePenalty(updatedAt string, now time.Time) float64 {
-	ts, ok := parsePackTime(updatedAt)
+	ts, ok := parseDBTime(updatedAt)
 	if !ok {
 		return 0
 	}
@@ -319,7 +478,7 @@ func packStalePenalty(updatedAt string, now time.Time) float64 {
 
 func packExpiryPenalty(item MemoryItem, now time.Time) float64 {
 	if item.ExpiresAt != nil && *item.ExpiresAt != "" {
-		if expires, ok := parsePackTime(*item.ExpiresAt); ok && !expires.After(now) {
+		if expires, ok := parseDBTime(*item.ExpiresAt); ok && !expires.After(now) {
 			return -0.40
 		}
 	}
@@ -354,7 +513,7 @@ func temporalOverlapBoost(item MemoryItem, asof string) float64 {
 	if asof == "" {
 		return 0
 	}
-	asofTime, ok := parsePackTime(asof)
+	asofTime, ok := parseDBTime(asof)
 	if !ok {
 		return 0
 	}
@@ -370,7 +529,7 @@ func temporalOverlapBoost(item MemoryItem, asof string) float64 {
 	toOk := true
 
 	if hasFrom {
-		fromTime, ok := parsePackTime(*item.ValidFrom)
+		fromTime, ok := parseDBTime(*item.ValidFrom)
 		if !ok {
 			return 0
 		}
@@ -378,7 +537,7 @@ func temporalOverlapBoost(item MemoryItem, asof string) float64 {
 	}
 
 	if hasTo {
-		toTime, ok := parsePackTime(*item.ValidTo)
+		toTime, ok := parseDBTime(*item.ValidTo)
 		if !ok {
 			return 0
 		}
@@ -394,16 +553,15 @@ func temporalOverlapBoost(item MemoryItem, asof string) float64 {
 	return -0.03
 }
 
-func parsePackTime(ts string) (time.Time, bool) {
+func parseDBTime(ts string) (time.Time, bool) {
 	ts = strings.TrimSpace(ts)
 	if ts == "" {
 		return time.Time{}, false
 	}
-	if parsed, err := time.Parse(time.RFC3339Nano, ts); err == nil {
-		return parsed, true
-	}
-	if parsed, err := time.Parse(time.RFC3339, ts); err == nil {
-		return parsed, true
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999"} {
+		if parsed, err := time.Parse(layout, ts); err == nil {
+			return parsed, true
+		}
 	}
 	return time.Time{}, false
 }
@@ -430,7 +588,7 @@ func (s *Store) packStructuralSignals(ids []int64) (map[int64]float64, map[int64
 		JOIN memory_items m2 ON m2.id = oe2.obs_id
 		WHERE oe1.obs_id IN (` + strings.Join(ph, ",") + `)
 		  AND m2.status = ?
-		  AND (m2.expires_at IS NULL OR m2.expires_at = '' OR m2.expires_at > strftime('%Y-%m-%dT%H:%M:%f','now'))
+		  AND ` + notExpiredSQL("m2") + `
 		GROUP BY oe1.obs_id`
 	entityArgs := append(append([]any{}, args...), MemoryStatusActive)
 	rows, err := s.queryItHook(s.db, entityQuery, entityArgs...)

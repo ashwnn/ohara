@@ -1057,135 +1057,71 @@ func realCmdStats(cfg store.Config) {
 
 // realCmdPrime builds an AI-optimised context pack for system prompt injection.
 func realCmdPrime(cfg store.Config) {
+	params := store.PackParams{BudgetTokens: 2000}
+	format := "md"
 	args := os.Args[2:]
-	project := ""
-	domain := ""
-	budget := 2000
-
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if strings.HasPrefix(arg, "--project=") {
-			project = strings.TrimPrefix(arg, "--project=")
-		} else if arg == "--project" && i+1 < len(args) {
-			project = args[i+1]
+		name, value, hasValue := strings.Cut(arg, "=")
+		knownFlag := name == "--project" || name == "--domain" || name == "--session" || name == "--kinds" || name == "--files" || name == "--format" || name == "--budget" || name == "--task"
+		if !hasValue && knownFlag && i+1 < len(args) {
 			i++
-		} else if strings.HasPrefix(arg, "--domain=") {
-			domain = strings.TrimPrefix(arg, "--domain=")
-		} else if arg == "--domain" && i+1 < len(args) {
-			domain = args[i+1]
-			i++
-		} else if strings.HasPrefix(arg, "--budget=") {
-			if n, err := strconv.Atoi(strings.TrimPrefix(arg, "--budget=")); err == nil {
-				budget = n
+			value = args[i]
+		}
+		switch name {
+		case "--project":
+			params.ProjectID = value
+		case "--domain":
+			params.Domain = value
+		case "--session":
+			params.SessionID = value
+		case "--task":
+			params.Task = value
+		case "--explain":
+			params.Explain = true
+		case "--kinds", "--files":
+			for _, part := range strings.Split(value, ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				if name == "--kinds" {
+					if !store.ValidMemoryKinds[part] {
+						fatal("invalid memory kind: " + part)
+					}
+					params.Kinds = append(params.Kinds, part)
+				} else {
+					params.Files = append(params.Files, part)
+				}
 			}
-		} else if !strings.HasPrefix(arg, "--") && project == "" {
-			project = arg
+		case "--format":
+			format = value
+		case "--budget":
+			if n, err := strconv.Atoi(value); err == nil {
+				params.BudgetTokens = n
+			}
+		default:
+			if !strings.HasPrefix(arg, "--") && params.ProjectID == "" {
+				params.ProjectID = arg
+			}
 		}
 	}
-
-	if project == "" {
-		project = os.Getenv("OHARA_PROJECT")
+	if params.ProjectID == "" {
+		params.ProjectID = os.Getenv("OHARA_PROJECT")
 	}
-	if project == "" {
+	if params.ProjectID == "" {
 		fatal("project is required (use --project or OHARA_PROJECT)")
 	}
-
 	s, err := storeNew(cfg)
 	if err != nil {
 		fatal("store: " + err.Error())
 	}
 	defer s.Close()
-
-	// Query memory items filtered by project
-	items, err := s.GetMemories(project, "", "", store.MemoryStatusActive, 100)
+	text, _, err := s.BuildPrime(params, format, false)
 	if err != nil {
 		fatal("prime: " + err.Error())
 	}
-
-	// Filter by domain
-	if domain != "" {
-		filtered := make([]store.MemoryItem, 0)
-		for _, it := range items {
-			if it.Domain == domain {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
-	}
-
-	// Separate knowledge (foundational/tactical) vs episode (observational)
-	var knowledge, episode []store.MemoryItem
-	for _, it := range items {
-		if it.Classification == "observational" {
-			episode = append(episode, it)
-		} else {
-			knowledge = append(knowledge, it)
-		}
-	}
-
-	sections := []struct {
-		title string
-		kind  string
-		items []store.MemoryItem
-	}{
-		{"Decisions", store.MemoryKindDecision, nil},
-		{"Patterns", store.MemoryKindPattern, nil},
-		{"Known Failures", store.MemoryKindBugfix, nil},
-		{"Procedures", store.MemoryKindProcedure, nil},
-	}
-	kindToIdx := map[string]int{
-		store.MemoryKindDecision:  0,
-		store.MemoryKindPattern:   1,
-		store.MemoryKindBugfix:    2,
-		store.MemoryKindProcedure: 3,
-	}
-
-	for _, it := range knowledge {
-		if idx, ok := kindToIdx[it.Kind]; ok {
-			sections[idx].items = append(sections[idx].items, it)
-		}
-	}
-	// Episode tier: append to all sections after knowledge
-	for _, it := range episode {
-		if idx, ok := kindToIdx[it.Kind]; ok {
-			sections[idx].items = append(sections[idx].items, it)
-		}
-	}
-
-	// Estimate token count (rough: 1 token ≈ 4 chars)
-	usedTokens := 0
-	estimateTokens := func(s string) int { return (len(s) / 4) + 1 }
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("## Ohara Context: %s", project))
-	if domain != "" {
-		sb.WriteString(fmt.Sprintf(" [%s]", domain))
-	}
-	sb.WriteString(fmt.Sprintf("\nGenerated: %s | Budget: %d tokens\n\n",
-		time.Now().Format(time.RFC3339), budget))
-
-	for _, sec := range sections {
-		if len(sec.items) == 0 {
-			continue
-		}
-		sb.WriteString(fmt.Sprintf("### %s\n", sec.title))
-		for _, it := range sec.items {
-			tags := ""
-			if len(it.Tags) > 0 {
-				tags = " [" + strings.Join(it.Tags, ", ") + "]"
-			}
-			line := fmt.Sprintf("- **%s**%s (%s)\n%s\n\n",
-				it.Title, tags, it.Kind, it.Body)
-			if usedTokens+estimateTokens(line) > budget {
-				break
-			}
-			sb.WriteString(line)
-			usedTokens += estimateTokens(line)
-		}
-		sb.WriteString("\n")
-	}
-
-	fmt.Print(sb.String())
+	fmt.Print(text)
 }
 
 func realCmdPack(cfg store.Config) {
@@ -1194,6 +1130,7 @@ func realCmdPack(cfg store.Config) {
 	sessionID := ""
 	domain := ""
 	asof := ""
+	task := ""
 	budget := 400
 	explain := false
 
@@ -1219,6 +1156,11 @@ func realCmdPack(cfg store.Config) {
 			asof = strings.TrimPrefix(arg, "--asof=")
 		case arg == "--asof" && i+1 < len(args):
 			asof = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--task="):
+			task = strings.TrimPrefix(arg, "--task=")
+		case arg == "--task" && i+1 < len(args):
+			task = args[i+1]
 			i++
 		case strings.HasPrefix(arg, "--budget="):
 			if n, err := strconv.Atoi(strings.TrimPrefix(arg, "--budget=")); err == nil {
@@ -1255,6 +1197,7 @@ func realCmdPack(cfg store.Config) {
 		BudgetTokens: budget,
 		Domain:       domain,
 		Asof:         asof,
+		Task:         task,
 		Explain:      explain,
 	})
 	if err != nil {

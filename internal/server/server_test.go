@@ -2302,6 +2302,71 @@ func TestTrustFilter_ReadToken_SeesOnlyLowTrustMemories(t *testing.T) {
 	}
 }
 
+func TestRegressionLowTrustPackEndpoints(t *testing.T) {
+	st := newServerTestStore(t)
+	srv := New(st, 0)
+	srv.SetAuthenticator(&stubRoleAuth{roles: []auth.Role{auth.RoleRead}})
+	addTestMemory(t, st, "trust-pack", "system")
+	addTestMemory(t, st, "trust-pack", "tool")
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/pack", `{"project_id":"trust-pack"}`},
+		{http.MethodGet, "/context?project=trust-pack", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer any")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		if tc.method == http.MethodPost {
+			req = req.WithContext(auth.ContextWithClaims(req.Context(), &auth.Claims{Roles: []auth.Role{auth.RoleRead}}))
+			srv.handlePack(rec, req)
+		} else {
+			srv.Handler().ServeHTTP(rec, req)
+		}
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "test-system") || !strings.Contains(rec.Body.String(), "test-tool") {
+			t.Errorf("%s: %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestTaskPackHTTP(t *testing.T) {
+	st := newServerTestStore(t)
+	for _, title := range []string{"frontend colors", "webhook delivery"} {
+		if _, err := st.AddMemory(store.AddMemoryParams{
+			ProjectID: "task-http", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision,
+			Title: title, Body: "retry delivery", Classification: "tactical",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := New(st, 0)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/pack", `{"project_id":"task-http","task":"webhook","explain":true}`},
+		{http.MethodGet, "/context?project=task-http&task=webhook&budget_tokens=34", ""},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "webhook") {
+			t.Errorf("%s: %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+		if tc.method == http.MethodPost && !strings.Contains(rec.Body.String(), `"task_relevance"`) {
+			t.Errorf("missing task score: %s", rec.Body.String())
+		}
+		if tc.method == http.MethodGet && strings.Contains(rec.Body.String(), "frontend colors") {
+			t.Errorf("task did not prioritize webhook: %s", rec.Body.String())
+		}
+	}
+}
+
 func TestTrustFilter_AdminToken_SeesAllMemories(t *testing.T) {
 	st := newServerTestStore(t)
 	srv := New(st, 0)

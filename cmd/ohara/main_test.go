@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
@@ -15,6 +16,64 @@ import (
 	versioncheck "github.com/ashwnn/ohara/internal/version"
 	mcpserver "github.com/mark3labs/mcp-go/server"
 )
+
+func TestRegressionPrimeCLIFormatsAndFilters(t *testing.T) {
+	cfg := testConfig(t)
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []store.AddMemoryParams{
+		{ProjectID: "cli-prime", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision, Title: "decision", Body: "body"},
+		{ProjectID: "cli-prime", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDiscovery, Title: "episode", Body: "episode body", SessionID: "abc", Classification: "observational"},
+	} {
+		if _, err := s.AddMemory(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	withArgs(t, "ohara", "prime", "--project", "cli-prime", "--format=json", "--session", "abc", "--kinds=decision,discovery")
+	stdout, _ := captureOutput(t, func() { realCmdPrime(cfg) })
+	var result struct {
+		ItemCount int   `json:"item_count"`
+		Episodes  []any `json:"episodes"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil || result.ItemCount != 2 || len(result.Episodes) != 1 {
+		t.Fatalf("prime output: %q, result=%+v, err=%v", stdout, result, err)
+	}
+}
+
+func TestTaskPackAndPrimeCLI(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.RetrievalMode = "fts5"
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, title := range []string{"webhook delivery", "frontend colors"} {
+		if _, err := s.AddMemory(store.AddMemoryParams{
+			ProjectID: "task-cli", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision,
+			Title: title, Body: "instructions", Classification: "tactical",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	withArgs(t, "ohara", "prime", "--project", "task-cli", "--task", "webhook", "--explain")
+	text, _ := captureOutput(t, func() { realCmdPrime(cfg) })
+	if !strings.Contains(text, "[why:") || !strings.Contains(text, "task_relevance") {
+		t.Errorf("prime output: %s", text)
+	}
+	withArgs(t, "ohara", "pack", "--project", "task-cli", "--task=webhook", "--explain")
+	text, _ = captureOutput(t, func() { realCmdPack(cfg) })
+	if !strings.Contains(text, "task_relevance") || !strings.Contains(text, "matched task (rank 1)") {
+		t.Errorf("pack output: %s", text)
+	}
+}
 
 func testConfig(t *testing.T) store.Config {
 	t.Helper()

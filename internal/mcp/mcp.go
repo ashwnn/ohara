@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -799,7 +798,7 @@ Examples:
 	if shouldRegister("mem_pack", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_pack",
-				mcp.WithDescription("Build a token-budget-aware context pack from memory items within a token budget."),
+				mcp.WithDescription("Build a token-budget-aware context pack, optionally ranked for a task."),
 				mcp.WithTitleAnnotation("Build Memory Pack"),
 				mcp.WithReadOnlyHintAnnotation(true),
 				mcp.WithDestructiveHintAnnotation(false),
@@ -818,6 +817,9 @@ Examples:
 				mcp.WithString("domain",
 					mcp.Description("Optional domain filter"),
 				),
+				mcp.WithString("task",
+					mcp.Description("Optional task description to rank relevant memories"),
+				),
 				mcp.WithString("asof",
 					mcp.Description("Optional as-of timestamp filter (RFC3339)"),
 				),
@@ -829,7 +831,7 @@ Examples:
 	if shouldRegister("mem_pack_explain", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_pack_explain",
-				mcp.WithDescription("Build a context pack and return score-component explain output for included/excluded memories."),
+				mcp.WithDescription("Build a task-aware context pack and return score-component explanations for included/excluded memories."),
 				mcp.WithDeferLoading(true),
 				mcp.WithTitleAnnotation("Explain Memory Pack"),
 				mcp.WithReadOnlyHintAnnotation(true),
@@ -848,6 +850,9 @@ Examples:
 				),
 				mcp.WithString("domain",
 					mcp.Description("Optional domain filter"),
+				),
+				mcp.WithString("task",
+					mcp.Description("Optional task description to rank relevant memories"),
 				),
 				mcp.WithString("asof",
 					mcp.Description("Optional as-of timestamp filter (RFC3339)"),
@@ -1114,7 +1119,7 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 	if shouldRegister("mem_prime", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_prime",
-				mcp.WithDescription("Build a structured prime context pack with Knowledge vs Episode tier separation. Returns memory items organized by Decisions, Patterns, Known Failures, and Procedures sections."),
+				mcp.WithDescription("Build a scored task-aware context pack by kind, optionally explaining selections; the episode tier is opt-in via session_id."),
 				mcp.WithTitleAnnotation("Prime Context"),
 				mcp.WithReadOnlyHintAnnotation(true),
 				mcp.WithDestructiveHintAnnotation(false),
@@ -1127,6 +1132,12 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 				mcp.WithString("domain",
 					mcp.Description("Filter by domain/namespace"),
 				),
+				mcp.WithString("task",
+					mcp.Description("Optional task description to rank relevant memories"),
+				),
+				mcp.WithBoolean("explain",
+					mcp.Description("Include score components explaining each selected memory"),
+				),
 				mcp.WithNumber("budget_tokens",
 					mcp.Description("Token budget for the prime context (default: 2000)"),
 				),
@@ -1136,6 +1147,9 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 				mcp.WithString("files",
 					mcp.Description("Comma-separated file/path hints to bias matching applies_to_json"),
 				),
+				mcp.WithString("session_id",
+					mcp.Description("Opt in to the episode tier for this session"),
+				),
 				mcp.WithString("format",
 					mcp.Description("Output format: md (default), xml, or json"),
 				),
@@ -1143,7 +1157,7 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 					mcp.Description("Include [written_by] actor tags in output entries"),
 				),
 			),
-			wrapToolHandler("mem_prime", requireMCPProjectScope("project")(handlePrime(s))),
+			wrapToolHandler("mem_prime", requireMCPProjectScope("project_id")(handlePrime(s))),
 		)
 	}
 
@@ -2038,6 +2052,7 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 		project, _ := req.GetArguments()["project"].(string)
 		domain, _ := req.GetArguments()["domain"].(string)
 		asof, _ := req.GetArguments()["asof"].(string)
+		task, _ := req.GetArguments()["task"].(string)
 
 		// Apply default project when LLM sends empty
 		if project == "" {
@@ -2059,6 +2074,8 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 			BudgetTokens: budgetTokens,
 			Domain:       domain,
 			Asof:         asof,
+			Task:         task,
+			LowTrust:     isLowTrustCtx(ctx),
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to get context: " + err.Error()), nil
@@ -2181,6 +2198,7 @@ func handlePack(s *store.Store) server.ToolHandlerFunc {
 		sessionID, _ := req.GetArguments()["session_id"].(string)
 		domain, _ := req.GetArguments()["domain"].(string)
 		asof, _ := req.GetArguments()["asof"].(string)
+		task, _ := req.GetArguments()["task"].(string)
 		budgetTokens := intArg(req, "budget_tokens", 400)
 
 		result, err := s.BuildPack(store.PackParams{
@@ -2189,6 +2207,8 @@ func handlePack(s *store.Store) server.ToolHandlerFunc {
 			BudgetTokens: budgetTokens,
 			Domain:       domain,
 			Asof:         asof,
+			Task:         task,
+			LowTrust:     isLowTrustCtx(ctx),
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to build pack: " + err.Error()), nil
@@ -2218,6 +2238,7 @@ func handlePackExplain(s *store.Store) server.ToolHandlerFunc {
 			Domain:       domain,
 			Asof:         asof,
 			Explain:      true,
+			LowTrust:     isLowTrustCtx(ctx),
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to build explained pack: " + err.Error()), nil
@@ -2566,212 +2587,40 @@ func handleListDomains(s *store.Store) server.ToolHandlerFunc {
 // handlePrime builds a structured prime context pack with Knowledge vs Episode tier separation.
 func handlePrime(s *store.Store) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		projectID, _ := req.GetArguments()["project_id"].(string)
-		domain, _ := req.GetArguments()["domain"].(string)
-		budgetTokens := intArg(req, "budget_tokens", 2000)
-		kindsStr, _ := req.GetArguments()["kinds"].(string)
-		filesStr, _ := req.GetArguments()["files"].(string)
-		format, _ := req.GetArguments()["format"].(string)
-		if format == "" {
-			format = "md"
-		}
-		showActor := boolArg(req, "show_actor", false)
-
-		if projectID == "" {
+		project, _ := req.GetArguments()["project_id"].(string)
+		if project == "" {
 			return mcp.NewToolResultError("project_id is required"), nil
 		}
-
-		// Parse kinds filter
-		var kindFilter string
-		if kindsStr != "" {
-			kindFilter = kindsStr
+		domain, _ := req.GetArguments()["domain"].(string)
+		task, _ := req.GetArguments()["task"].(string)
+		session, _ := req.GetArguments()["session_id"].(string)
+		kinds, _ := req.GetArguments()["kinds"].(string)
+		files, _ := req.GetArguments()["files"].(string)
+		format, _ := req.GetArguments()["format"].(string)
+		split := func(value string) []string {
+			var out []string
+			for _, part := range strings.Split(value, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					out = append(out, part)
+				}
+			}
+			return out
 		}
-
-		// Query active memory items for project
-		items, err := s.GetMemories(projectID, "", kindFilter, store.MemoryStatusActive, 100)
+		kindList := split(kinds)
+		for _, kind := range kindList {
+			if !store.ValidMemoryKinds[kind] {
+				return mcp.NewToolResultError("invalid memory kind: " + kind), nil
+			}
+		}
+		text, _, err := s.BuildPrime(store.PackParams{
+			ProjectID: project, Domain: domain, SessionID: session, Task: task,
+			BudgetTokens: intArg(req, "budget_tokens", 2000),
+			Kinds:        kindList, Files: split(files), LowTrust: isLowTrustCtx(ctx), Explain: boolArg(req, "explain", false),
+		}, format, boolArg(req, "show_actor", false))
 		if err != nil {
-			return mcp.NewToolResultError("Failed to get memories: " + err.Error()), nil
+			return mcp.NewToolResultError("Failed to build prime: " + err.Error()), nil
 		}
-
-		// Apply trust-level filtering for low-trust principals.
-		items = store.FilterByTrustLevel(items, isLowTrustCtx(ctx))
-
-		// Filter by domain if specified
-		if domain != "" {
-			var filtered []store.MemoryItem
-			for _, item := range items {
-				if item.Domain == domain {
-					filtered = append(filtered, item)
-				}
-			}
-			items = filtered
-		}
-
-		// Optional file/path bias using applies_to_json match.
-		if filesStr != "" {
-			var hints []string
-			for _, p := range strings.Split(filesStr, ",") {
-				p = strings.TrimSpace(p)
-				if p != "" {
-					hints = append(hints, p)
-				}
-			}
-			if len(hints) > 0 {
-				score := func(it store.MemoryItem) int {
-					m := 0
-					for _, h := range hints {
-						if strings.Contains(it.AppliesToJSON, h) {
-							m++
-						}
-					}
-					return m
-				}
-				sort.SliceStable(items, func(i, j int) bool {
-					return score(items[i]) > score(items[j])
-				})
-			}
-		}
-
-		// Separate into Knowledge tier (foundational/tactical) and Episode tier (observational)
-		var knowledge, episode []store.MemoryItem
-		for _, item := range items {
-			switch item.Classification {
-			case "foundational", "tactical":
-				knowledge = append(knowledge, item)
-			case "observational":
-				episode = append(episode, item)
-			default:
-				// Unclassified defaults to knowledge for prime purposes
-				knowledge = append(knowledge, item)
-			}
-		}
-
-		// Group by kind for structured output
-		type section struct {
-			title  string
-			items  []store.MemoryItem
-			header string
-		}
-		sections := []section{
-			{title: "Decisions", header: "## Decisions\n"},
-			{title: "Patterns", header: "## Patterns\n"},
-			{title: "Known Failures", header: "## Known Failures\n"},
-			{title: "Procedures", header: "## Procedures\n"},
-		}
-		kindToSection := map[string]int{
-			store.MemoryKindDecision:  0,
-			store.MemoryKindPattern:   1,
-			store.MemoryKindBugfix:    2,
-			store.MemoryKindProcedure: 3,
-		}
-
-		// Batch-fetch outcome counts for all items at once to avoid N+1 queries.
-		allIDs := make([]int64, 0, len(items))
-		for _, item := range items {
-			allIDs = append(allIDs, item.ID)
-		}
-		outcomeMap, _ := s.GetMemoryOutcomesCountBatch(allIDs)
-
-		// formatSectionItem formats a single memory item as a string.
-		formatSectionItem := func(item store.MemoryItem) string {
-			tags := ""
-			if len(item.Tags) > 0 {
-				tags = " [" + strings.Join(item.Tags, ", ") + "]"
-			}
-			actorTag := ""
-			if showActor && item.WrittenBy != "" {
-				actorTag = " [" + item.WrittenBy + "]"
-			}
-			annotations := ""
-			if item.Kind == store.MemoryKindProcedure && item.TriggerCondition != "" {
-				annotations += fmt.Sprintf(" [when: %s]", item.TriggerCondition)
-			}
-			if item.UtilityWeight > 0 {
-				annotations += fmt.Sprintf(" [weight: %.2f]", item.UtilityWeight)
-			}
-			if oc, ok := outcomeMap[item.ID]; ok {
-				total := oc.Success + oc.Failure + oc.Unknown
-				if total > 0 {
-					annotations += fmt.Sprintf(" [outcomes: %d ok, %d fail, %d unknown]", oc.Success, oc.Failure, oc.Unknown)
-				}
-			}
-			return fmt.Sprintf("**%s** (%s)%s%s%s\n%s",
-				item.Title, item.Kind, tags, actorTag, annotations, item.Body)
-		}
-
-		buildSection := func(sec section) string {
-			var sb strings.Builder
-			sb.WriteString(sec.header)
-			for _, item := range sec.items {
-				section := formatSectionItem(item)
-				if estimateTokens(sb.String())+estimateTokens(section) > budgetTokens {
-					break
-				}
-				sb.WriteString(section)
-				sb.WriteString("\n\n")
-			}
-			return sb.String()
-		}
-
-		var b strings.Builder
-
-		// Build knowledge sections first (preserve Decisions and Patterns last)
-		for _, item := range knowledge {
-			idx := kindToSection[item.Kind]
-			sections[idx].items = append(sections[idx].items, item)
-		}
-
-		// Append episode items to relevant sections
-		for _, item := range episode {
-			idx := kindToSection[item.Kind]
-			sections[idx].items = append(sections[idx].items, item)
-		}
-
-		if format == "xml" {
-			b.WriteString("<context>\n")
-		} else if format == "json" {
-			b.WriteString("{\n  \"knowledge\": {\n")
-			first := true
-			for _, sec := range sections {
-				if len(sec.items) == 0 {
-					continue
-				}
-				if !first {
-					b.WriteString(",\n")
-				}
-				first = false
-				b.WriteString(fmt.Sprintf("    \"%s\": [\n", sec.title))
-				for i, item := range sec.items {
-					if estimateTokens(b.String())+estimateTokens(item.Title) > budgetTokens {
-						break
-					}
-					if i > 0 {
-						b.WriteString(",\n")
-					}
-					b.WriteString(fmt.Sprintf("      {\"id\": %d, \"title\": %q, \"kind\": %q}",
-						item.ID, item.Title, item.Kind))
-				}
-				b.WriteString("\n    ]")
-			}
-			b.WriteString("\n  }\n}\n")
-			return mcp.NewToolResultText(b.String()), nil
-		}
-
-		// Markdown format (default)
-		b.WriteString("## Knowledge Tier\n\n")
-		for _, sec := range sections {
-			if len(sec.items) == 0 {
-				continue
-			}
-			content := buildSection(sec)
-			if estimateTokens(b.String())+estimateTokens(content) > budgetTokens {
-				break
-			}
-			b.WriteString(content)
-			b.WriteString("\n")
-		}
-
-		return mcp.NewToolResultText(b.String()), nil
+		return mcp.NewToolResultText(text), nil
 	}
 }
 
@@ -2818,16 +2667,15 @@ func handleMarkUsed(s *store.Store) server.ToolHandlerFunc {
 		}
 
 		updated := 0
-		now := time.Now().Format(time.RFC3339)
 		for _, id := range ids {
 			_, err := s.Exec(
-				`INSERT INTO memory_usage (memory_id, event, session_id, ts) VALUES (?, ?, ?, ?)`,
-				id, event, sessionID, now,
+				`INSERT INTO memory_usage (memory_id, event, session_id, ts) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%f','now'))`,
+				id, event, sessionID,
 			)
 			if err == nil {
 				s.Exec(
-					`UPDATE memory_items SET access_count = access_count + 1, last_accessed = ? WHERE id = ?`,
-					now, id,
+					`UPDATE memory_items SET access_count = access_count + 1, last_accessed = strftime('%Y-%m-%dT%H:%M:%f','now') WHERE id = ?`,
+					id,
 				)
 				updated++
 			}

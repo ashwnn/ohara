@@ -100,10 +100,10 @@ sequenceDiagram
     O->>S: Store session summary<br/>(episodic record)
 
     Note over A,S: Hours or days later
-    A->>O: mem_prime(<br/>project="myapp",<br/>budget=2000)
-    O->>S: Query foundational + tactical<br/>memories, sort by relevance
-    O->>O: Compute: decay x access x outcomes
-    O-->>A: Markdown block:<br/>## Decisions<br/>## Patterns<br/>## Procedures<br/>## Conflicts
+    A->>O: mem_prime(<br/>project_id="myapp",<br/>budget_tokens=2000)
+    O->>S: Gather scored knowledge candidates<br/>(episodes opt in via session_id)
+    O->>O: Rank by relevance, recency,<br/>usage and outcomes
+    O-->>A: Markdown sections:<br/>Decisions / Patterns / Known Failures<br/>/ Procedures / Reference / …
 
     A->>O: mem_search(<br/>"auth middleware",<br/>domain=auth)
     O->>S: FTS5 search + optional<br/>embedding hybrid (RRF blend)
@@ -220,6 +220,10 @@ Each feature was motivated by a specific failure mode identified through compara
 
 **Why**: Mulch's `prime` emits compact markdown designed for direct injection into a system prompt. The two-tier model (Knowledge tier injected by default, Episode tier opt-in) prevents session noise from crowding out high-signal decisions and patterns.
 
+`ohara prime --project myapp --session session-id --kinds decision,pattern --files path/to/file --format json` uses the same scored selection as `mem_prime`. Omit `--session` (or `session_id` for MCP) to exclude episode memories. Formats are `md`, `json`, and `xml`; the default budget is 2000 tokens and the maximum is 8000.
+
+Use `ohara prime --project myapp --task "implement webhook retries" --explain` to rank task matches and explain selections. `ohara pack` accepts the same `--task` hint and its `--explain` shows scores; MCP `mem_prime`, `mem_pack`, and `mem_pack_explain` accept `task`, and `mem_prime` also accepts `explain`.
+
 ### Lifecycle forgetting and consolidation maintenance
 
 **Problem**: Old, unused memories accumulate and never get cleaned up. Candidate memories from consolidation sit unreviewed and pile up.
@@ -302,6 +306,8 @@ OHARA_RETRIEVAL_MODE=hybrid OHARA_EMBEDDING_BACKEND=ollama ohara serve
 ohara jobs run --once
 ohara pack --project my-project --explain
 ```
+
+Retrieval defaults to `auto`, using hybrid when embeddings are available and FTS5 otherwise. Set `OHARA_RETRIEVAL_MODE=fts5` to disable the vector lane explicitly.
 
 ## Production Ready
 

@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"strings"
@@ -66,6 +67,223 @@ func TestNewServerRegistersTools(t *testing.T) {
 	srv := NewServer(s)
 	if srv == nil {
 		t.Fatalf("expected MCP server instance")
+	}
+}
+
+func TestRegressionLowTrustPackText(t *testing.T) {
+	s := newMCPTestStore(t)
+	_, err := s.AddMemory(store.AddMemoryParams{
+		ProjectID: "trust-regression", Scope: store.MemoryScopeProject,
+		Kind: store.MemoryKindDecision, Title: "private title", Body: "private body",
+		TrustLevel: "user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := auth.ContextWithClaims(context.Background(), &auth.Claims{
+		Subject: "reader", Roles: []auth.Role{auth.RoleRead},
+	})
+	req := mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"project_id": "trust-regression",
+	}}}
+	for name, handler := range map[string]func(context.Context, mcppkg.CallToolRequest) (*mcppkg.CallToolResult, error){
+		"pack": handlePack(s), "explain": handlePackExplain(s),
+	} {
+		res, err := handler(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text := callResultText(t, res); strings.Contains(text, "private") {
+			t.Errorf("%s leaked: %s", name, text)
+		}
+	}
+}
+
+func TestRegressionPrimeProjectScope(t *testing.T) {
+	s := newMCPTestStore(t)
+	tool := NewServer(s).GetTool("mem_prime")
+	if tool == nil {
+		t.Fatal("mem_prime not registered")
+	}
+	ctx := auth.ContextWithClaims(context.Background(), &auth.Claims{
+		Subject: "reader", Roles: []auth.Role{auth.RoleRead}, AllowedProjects: []string{"allowed"},
+	})
+	res, err := tool.Handler(ctx, mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{
+		Arguments: map[string]any{"project_id": "forbidden"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(callResultText(t, res), "project not allowed") {
+		t.Fatalf("expected project rejection: %+v", res)
+	}
+}
+
+func TestRegressionPrimeFormatsAndKinds(t *testing.T) {
+	s := newMCPTestStore(t)
+	for _, item := range []store.AddMemoryParams{
+		{ProjectID: "prime-regression", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision, Title: "decision entry", Body: "decision body"},
+		{ProjectID: "prime-regression", Scope: store.MemoryScopeProject, Kind: store.MemoryKindPattern, Title: "pattern entry", Body: "pattern body"},
+		{ProjectID: "prime-regression", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDiscovery, Title: "reference entry", Body: "reference body", Classification: "tactical"},
+		{ProjectID: "prime-regression", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDiscovery, Title: "episode entry", Body: "episode body", Classification: "observational", SessionID: "session-a"},
+	} {
+		if _, err := s.AddMemory(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(args map[string]any) *mcppkg.CallToolResult {
+		t.Helper()
+		args["project_id"] = "prime-regression"
+		res, err := handlePrime(s)(context.Background(), mcppkg.CallToolRequest{
+			Params: mcppkg.CallToolParams{Arguments: args},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	text := callResultText(t, call(map[string]any{"kinds": "decision,pattern"}))
+	if !strings.Contains(text, "decision entry") || !strings.Contains(text, "pattern entry") || strings.Contains(text, "reference entry") {
+		t.Errorf("kinds filter: %s", text)
+	}
+	text = callResultText(t, call(map[string]any{}))
+	if !strings.Contains(text, "### Reference") || strings.Contains(text, "episode body") {
+		t.Errorf("default sections: %s", text)
+	}
+	text = callResultText(t, call(map[string]any{"session_id": "session-a"}))
+	if !strings.Contains(text, "### Episode Tier") || strings.Count(text, "episode body") != 1 {
+		t.Errorf("episode section: %s", text)
+	}
+	if res := call(map[string]any{"kinds": "decision,invalidkind"}); !res.IsError || !strings.Contains(callResultText(t, res), "invalidkind") {
+		t.Errorf("invalid kind: %+v", res)
+	}
+	for _, format := range []string{"json", "xml"} {
+		t.Run(format, func(t *testing.T) {
+			text := callResultText(t, call(map[string]any{"format": format}))
+			var err error
+			if format == "json" {
+				var data any
+				err = json.Unmarshal([]byte(text), &data)
+			} else {
+				var data struct{ XMLName xml.Name }
+				err = xml.Unmarshal([]byte(text), &data)
+			}
+			if err != nil {
+				t.Errorf("invalid %s: %v; %s", format, err, text)
+			}
+		})
+	}
+}
+
+func TestTaskPrimeExplainFormats(t *testing.T) {
+	s := newMCPTestStore(t)
+	if _, err := s.AddMemory(store.AddMemoryParams{
+		ProjectID: "task-prime-mcp", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision,
+		Title: "webhook retries", Body: "webhook delivery backoff", Classification: "tactical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		format  string
+		explain bool
+	}{
+		{"md", true}, {"json", true}, {"json", false}, {"xml", true},
+	} {
+		args := map[string]any{"project_id": "task-prime-mcp", "task": "webhook", "format": tc.format, "explain": tc.explain}
+		res, err := handlePrime(s)(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: args}})
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %+v %v", tc.format, res, err)
+		}
+		text := callResultText(t, res)
+		switch tc.format {
+		case "md":
+			if !strings.Contains(text, "[why:") || !strings.Contains(text, "task_relevance") {
+				t.Errorf("markdown: %s", text)
+			}
+		case "json":
+			var data map[string]any
+			if err := json.Unmarshal([]byte(text), &data); err != nil || strings.Contains(text, `"why"`) != tc.explain {
+				t.Errorf("json: %s (%v)", text, err)
+			}
+		case "xml":
+			if !strings.Contains(text, `why="`) || !strings.Contains(text, "task_relevance") {
+				t.Errorf("xml: %s", text)
+			}
+		}
+	}
+}
+
+func TestTaskPackMCPTrustAndSession(t *testing.T) {
+	s := newMCPTestStore(t)
+	for _, item := range []store.AddMemoryParams{
+		{ProjectID: "task-secure-mcp", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision, Title: "webhook safe", Body: "visible", Classification: "tactical", TrustLevel: "tool"},
+		{ProjectID: "task-secure-mcp", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision, Title: "webhook private", Body: "hidden", Classification: "tactical", TrustLevel: "user"},
+		{ProjectID: "task-secure-mcp", Scope: store.MemoryScopeProject, Kind: store.MemoryKindDecision, Title: "webhook episode", Body: "other-session", Classification: "observational", TrustLevel: "tool", SessionID: "session-a"},
+	} {
+		if _, err := s.AddMemory(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := auth.ContextWithClaims(context.Background(), &auth.Claims{Roles: []auth.Role{auth.RoleRead}})
+	req := mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"project_id": "task-secure-mcp", "task": "webhook", "session_id": "session-b",
+	}}}
+	for name, handler := range map[string]func(context.Context, mcppkg.CallToolRequest) (*mcppkg.CallToolResult, error){
+		"pack": handlePack(s), "explain": handlePackExplain(s),
+	} {
+		res, err := handler(ctx, req)
+		if err != nil || res.IsError {
+			t.Fatalf("%s: %+v %v", name, res, err)
+		}
+		text := callResultText(t, res)
+		if !strings.Contains(text, "visible") || strings.Contains(text, "hidden") || strings.Contains(text, "other-session") {
+			t.Errorf("%s: %s", name, text)
+		}
+	}
+}
+
+func TestTaskMCPSchemas(t *testing.T) {
+	srv := NewServer(newMCPTestStore(t))
+	for _, name := range []string{"mem_pack", "mem_pack_explain", "mem_prime"} {
+		tool := srv.GetTool(name)
+		if tool == nil {
+			t.Fatalf("missing tool %s", name)
+		}
+		data, err := json.Marshal(tool.Tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"task"`) || (name == "mem_prime" && !strings.Contains(string(data), `"explain"`)) {
+			t.Errorf("%s schema: %s", name, data)
+		}
+	}
+}
+
+func TestRegressionMarkUsedUsesUTCDatabaseTime(t *testing.T) {
+	s := newMCPTestStore(t)
+	id := createTestMemory(t, s)
+	t.Setenv("TZ", "Pacific/Honolulu")
+	old := time.Local
+	time.Local = time.FixedZone("test", -10*60*60)
+	t.Cleanup(func() { time.Local = old })
+	res, err := handleMarkUsed(s)(context.Background(), mcppkg.CallToolRequest{
+		Params: mcppkg.CallToolParams{Arguments: map[string]any{"memory_id": float64(id)}},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("mark used: %v, %v", res, err)
+	}
+	var ts, accessed string
+	if err := s.QueryRow("SELECT ts FROM memory_usage WHERE memory_id = ?", id).Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueryRow("SELECT last_accessed FROM memory_items WHERE id = ?", id).Scan(&accessed); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{ts, accessed} {
+		parsed, err := time.Parse("2006-01-02T15:04:05.000", value)
+		if err != nil || time.Since(parsed).Abs() > time.Minute {
+			t.Fatalf("invalid UTC timestamp %q: %v", value, err)
+		}
 	}
 }
 

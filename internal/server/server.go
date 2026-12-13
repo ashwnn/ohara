@@ -1108,6 +1108,8 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 	result, err := s.store.BuildPack(store.PackParams{
 		ProjectID:    project,
 		BudgetTokens: budgetTokens,
+		Task:         r.URL.Query().Get("task"),
+		LowTrust:     s.needsRedaction(r),
 	})
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
@@ -1501,6 +1503,7 @@ func (s *Server) handlePack(w http.ResponseWriter, r *http.Request) {
 		body.BudgetTokens = maxBudget
 	}
 
+	body.LowTrust = s.needsRedaction(r)
 	result, err := s.store.BuildPack(body)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())

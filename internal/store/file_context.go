@@ -69,7 +69,7 @@ func (s *Store) FileHistory(path, projectID string, limit int) ([]MemoryItem, er
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
-		  AND (expires_at IS NULL OR expires_at = '' OR expires_at > datetime('now'))`
+		  AND ` + notExpiredSQL("")
 	args := []any{MemoryStatusActive}
 	sqlQ += " AND (superseded_by IS NULL OR superseded_by = 0)"
 	if projectID != "" {

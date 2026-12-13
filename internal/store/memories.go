@@ -24,6 +24,14 @@ func nullableStringValue(ptr *string, fallback string) string {
 	return fallback
 }
 
+func notExpiredSQL(alias string) string {
+	if alias != "" {
+		alias += "."
+	}
+	col := alias + "expires_at"
+	return "(" + col + " IS NULL OR " + col + " = '' OR julianday(" + col + ") IS NULL OR julianday(" + col + ") > julianday('now'))"
+}
+
 // memoryAuditAction values for audit_log.action.
 const (
 	auditActionCreate  = "create"
@@ -279,7 +287,7 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 	// Only filter by expires_at when querying active items.
 	// Explicit non-active queries (e.g., archived) should return all matching items.
 	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		query += " AND (expires_at IS NULL OR expires_at = '' OR expires_at > datetime('now'))"
+		query += " AND " + notExpiredSQL("")
 	}
 
 	if projectID != "" {
@@ -706,7 +714,7 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 	// Only filter by expires_at when querying active items.
 	// Explicit non-active queries (e.g., archived) should return all matching items.
 	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		sqlQ += " AND (mi.expires_at IS NULL OR mi.expires_at = '' OR mi.expires_at > datetime('now'))"
+		sqlQ += " AND " + notExpiredSQL("mi")
 		sqlQ += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
 	}
 
@@ -729,15 +737,15 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 
 	// Temporal filters
 	if filters.asof != "" {
-		sqlQ += " AND (mi.valid_from IS NULL OR mi.valid_from <= ?) AND (mi.valid_to IS NULL OR mi.valid_to > ?)"
+		sqlQ += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
 		args = append(args, filters.asof, filters.asof)
 	}
 	if filters.since != "" {
-		sqlQ += " AND mi.updated_at >= ?"
+		sqlQ += " AND julianday(mi.updated_at) >= julianday(?)"
 		args = append(args, filters.since)
 	}
 	if filters.ingestedAsof != "" {
-		sqlQ += " AND mi.ingested_at <= ?"
+		sqlQ += " AND julianday(mi.ingested_at) <= julianday(?)"
 		args = append(args, filters.ingestedAsof)
 	}
 	if filters.sessionID != "" {
@@ -864,6 +872,9 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 			for _, score := range scored {
 				items = append(items, score.item)
 			}
+			if len(items) > limit {
+				items = items[:limit]
+			}
 		}
 	}
 
@@ -904,6 +915,9 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 		items = s.pprRerank(query, items)
 	}
 
+	if len(items) > limit {
+		items = items[:limit]
+	}
 	return items, nil
 }
 
@@ -1156,20 +1170,54 @@ func (s *Store) DetectConflict(p AddMemoryParams) (*ConflictInfo, error) {
 
 	bestBodyScore := 0.0
 	var bestBodyMatch *ConflictInfo
+	hybrid := s.hybridEnabled()
+	var newVec []float32
+	vectors := map[int64][]float32{}
+	if hybrid && len(existing) > 0 {
+		newVec, err = s.embedText(newBody)
+		if err != nil {
+			return best, nil
+		}
+		placeholders := make([]string, len(existing))
+		args := make([]any, len(existing))
+		for i, item := range existing {
+			placeholders[i] = "?"
+			args[i] = item.ID
+		}
+		rows, err := s.db.Query("SELECT obs_id, embedding FROM obs_embeddings WHERE obs_id IN ("+strings.Join(placeholders, ",")+")", args...)
+		if err != nil {
+			return nil, fmt.Errorf("detect conflict: load embeddings: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			var blob []byte
+			if err := rows.Scan(&id, &blob); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("detect conflict: scan embedding: %w", err)
+			}
+			if vec, err := bytesToFloats(blob); err == nil && len(vec) > 0 {
+				vectors[id] = vec
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("detect conflict: read embeddings: %w", err)
+		}
+	}
 
 	for i := range existing {
 		existingBody := existing[i].Title + " " + existing[i].Body
 		var score float64
 
-		if s.hybridEnabled() {
+		if hybrid {
 			// Use embedding cosine similarity for semantic comparison.
-			newVec, err := s.embedText(newBody)
-			if err != nil {
-				continue
-			}
-			existingVec, err := s.embedText(existingBody)
-			if err != nil {
-				continue
+			existingVec, ok := vectors[existing[i].ID]
+			if !ok {
+				existingVec, err = s.embedText(existingBody)
+				if err != nil {
+					continue
+				}
 			}
 			score = cosineSimilarity(newVec, existingVec)
 		} else {
@@ -1309,8 +1357,8 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       trigger_condition, utility_weight, consolidated_from,
 		       0 AS relevance_score
 		FROM memory_items
-		WHERE project_id = ? AND (updated_at < ? OR (updated_at = ? AND id < ?)) AND status = 'active'
-		ORDER BY updated_at DESC, id DESC
+		WHERE project_id = ? AND (julianday(updated_at) < julianday(?) OR (julianday(updated_at) = julianday(?) AND id < ?)) AND status = 'active'
+		ORDER BY julianday(updated_at) DESC, id DESC
 		LIMIT ?`,
 		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
 	)
@@ -1345,8 +1393,8 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       trigger_condition, utility_weight, consolidated_from,
 		       0 AS relevance_score
 		FROM memory_items
-		WHERE project_id = ? AND (updated_at > ? OR (updated_at = ? AND id > ?)) AND status = 'active'
-		ORDER BY updated_at ASC, id ASC
+		WHERE project_id = ? AND (julianday(updated_at) > julianday(?) OR (julianday(updated_at) = julianday(?) AND id > ?)) AND status = 'active'
+		ORDER BY julianday(updated_at) ASC, id ASC
 		LIMIT ?`,
 		anchor.ProjectID, anchor.UpdatedAt, anchor.UpdatedAt, anchor.ID, count,
 	)
@@ -1512,8 +1560,8 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 		 JOIN entities e ON e.id = oe.entity_id
 		 WHERE lower(e.name) = lower(?)
 		   AND m.status = ?
-		   AND (m.valid_from IS NULL OR m.valid_from = '' OR m.valid_from <= ?)
-		   AND (m.valid_to IS NULL OR m.valid_to = '' OR m.valid_to > ?)`
+		   AND (m.valid_from IS NULL OR m.valid_from = '' OR julianday(m.valid_from) <= julianday(?))
+		   AND (m.valid_to IS NULL OR m.valid_to = '' OR julianday(m.valid_to) > julianday(?))`
 	args := []any{entity, MemoryStatusActive, asofStr, asofStr}
 	if strings.TrimSpace(project) != "" {
 		query += ` AND e.project_key = ?`

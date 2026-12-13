@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/ashwnn/ohara/internal/token"
 )
@@ -20,76 +19,36 @@ const (
 // Follows the Ohara v2 spec: always include global items, then project items
 // up to budget.
 func (s *Store) BuildPack(p PackParams) (*PackResult, error) {
-	budget := p.BudgetTokens
-	if budget <= 0 {
-		budget = defaultBudgetTokens
+	selection, err := s.selectContext(p)
+	if err != nil {
+		return nil, err
 	}
-	if budget > maxBudgetTokens {
-		budget = maxBudgetTokens
-	}
+	return renderContextSelection(selection), nil
+}
 
+func renderContextSelection(selection *contextSelection) *PackResult {
 	result := &PackResult{
-		BudgetTokens: budget,
+		BudgetTokens: selection.budget,
 		MemoryItems:  []MemoryItem{},
+		Explain:      selection.explain,
+		Truncated:    selection.truncated,
 	}
-
-	candidates, err := s.collectPackCandidates(p)
-	if err != nil {
-		return nil, fmt.Errorf("build pack: collect candidates: %w", err)
-	}
-	if len(candidates) == 0 {
-		return result, nil
-	}
-
-	scoredCandidates, err := s.scorePackCandidates(candidates, p)
-	if err != nil {
-		return nil, fmt.Errorf("build pack: score candidates: %w", err)
-	}
-
-	remainingBudget := budget - 20 // reserve for section headers
 	globalSection := ""
 	projectSection := ""
-
-	for i := range scoredCandidates {
-		cand := scoredCandidates[i]
-		if cand.Item.Classification == "observational" && strings.TrimSpace(p.SessionID) == "" {
-			if p.Explain {
-				result.Explain = append(result.Explain, cand.Explain(false, "excluded: observational memory outside session scope"))
-			}
-			continue
+	for _, entry := range selection.entries {
+		itemSection := formatMemorySection(entry.cand.Item)
+		if entry.truncated {
+			itemSection = formatMemorySectionWithBody(entry.cand.Item, entry.body)
 		}
-
-		itemSection := formatMemorySection(cand.Item)
-		itemTokens := token.Count(itemSection)
-		include := false
-		reason := "excluded: exceeds remaining token budget"
-
-		if itemTokens > remainingBudget && itemTokens <= remainingBudget+200 && remainingBudget > 60 {
-			truncated := TruncateSearchDisplay(cand.Item.Body, remainingBudget-50)
-			itemSection = formatMemorySectionWithBody(cand.Item, truncated)
-			itemTokens = token.Count(itemSection)
-			if itemTokens <= remainingBudget {
-				include = true
-				reason = "included: truncated to fit remaining budget"
-			}
-		} else if itemTokens <= remainingBudget {
-			include = true
-			reason = "included: within remaining budget"
+		if entry.cand.Item.Scope == MemoryScopeGlobal {
+			globalSection += itemSection + "\n"
+		} else {
+			projectSection += itemSection + "\n"
 		}
-
-		if include {
-			if cand.Item.Scope == MemoryScopeGlobal {
-				globalSection += itemSection + "\n"
-			} else {
-				projectSection += itemSection + "\n"
-			}
-			result.MemoryItems = append(result.MemoryItems, cand.Item)
-			result.ItemCount++
-			remainingBudget -= itemTokens
-		}
-		if p.Explain {
-			result.Explain = append(result.Explain, cand.Explain(include, reason))
-		}
+		item := entry.cand.Item
+		item.Body = entry.body
+		result.MemoryItems = append(result.MemoryItems, item)
+		result.ItemCount++
 	}
 
 	// Assemble final pack.
@@ -102,11 +61,99 @@ func (s *Store) BuildPack(p PackParams) (*PackResult, error) {
 		b.WriteString("## Project\n\n")
 		b.WriteString(projectSection)
 	}
-
 	result.Pack = strings.TrimSpace(b.String())
 	result.TokenCount = token.Count(result.Pack)
-	result.Truncated = result.TokenCount >= budget
+	return result
+}
 
+type contextEntry struct {
+	cand      scoredPackCandidate
+	body      string
+	truncated bool
+}
+
+type contextSelection struct {
+	budget    int
+	entries   []contextEntry
+	explain   []PackExplainEntry
+	truncated bool
+}
+
+func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
+	budget := p.BudgetTokens
+	if budget <= 0 {
+		budget = defaultBudgetTokens
+	}
+	maxBudget := p.MaxBudgetTokens
+	if maxBudget <= 0 {
+		maxBudget = maxBudgetTokens
+	}
+	if budget > maxBudget {
+		budget = maxBudget
+	}
+
+	result := &contextSelection{budget: budget}
+
+	candidates, err := s.collectPackCandidates(&p)
+	if err != nil {
+		return nil, fmt.Errorf("build pack: collect candidates: %w", err)
+	}
+	candidates = FilterByTrustLevel(candidates, p.LowTrust)
+	if len(candidates) == 0 {
+		return result, nil
+	}
+
+	scoredCandidates, err := s.scorePackCandidates(candidates, p)
+	if err != nil {
+		return nil, fmt.Errorf("build pack: score candidates: %w", err)
+	}
+
+	remainingBudget := budget - 20 // reserve for section headers
+	for i := range scoredCandidates {
+		cand := scoredCandidates[i]
+		// Observational memories belong only to the session that created them.
+		if cand.Item.Classification == "observational" && (strings.TrimSpace(p.SessionID) == "" || cand.Item.SessionID != p.SessionID) {
+			if p.Explain {
+				result.explain = append(result.explain, cand.Explain(false, "excluded: observational memory outside session scope"))
+			}
+			continue
+		}
+
+		itemSection := formatMemorySection(cand.Item)
+		itemTokens := token.Count(itemSection)
+		include := false
+		reason := "excluded: exceeds remaining token budget"
+		body := cand.Item.Body
+		truncated := false
+
+		if itemTokens > remainingBudget && itemTokens <= remainingBudget+200 && remainingBudget > 60 {
+			body = TruncateSearchDisplay(cand.Item.Body, remainingBudget-50)
+			itemSection = formatMemorySectionWithBody(cand.Item, body)
+			itemTokens = token.Count(itemSection)
+			if itemTokens <= remainingBudget {
+				include = true
+				truncated = body != cand.Item.Body
+				reason = "included: truncated to fit remaining budget"
+			}
+		} else if itemTokens <= remainingBudget {
+			include = true
+			reason = "included: within remaining budget"
+		}
+
+		if include {
+			result.entries = append(result.entries, contextEntry{cand: cand, body: body, truncated: truncated})
+			remainingBudget -= itemTokens
+			if rank, ok := p.taskRanks[cand.Item.ID]; ok {
+				reason += fmt.Sprintf("; matched task (rank %d)", rank+1)
+			}
+		}
+		if !include || truncated {
+			result.truncated = true
+		}
+		if p.Explain {
+			result.explain = append(result.explain, cand.Explain(include, reason))
+		}
+	}
 	return result, nil
 }
 
@@ -128,22 +175,19 @@ func filterPackItems(items []MemoryItem, domain, asof string) []MemoryItem {
 }
 
 func memoryActiveAsOf(item MemoryItem, asof string) bool {
-	asofTime, err := time.Parse(time.RFC3339, asof)
-	if err != nil {
-		asofTime, err = time.Parse(time.RFC3339Nano, asof)
-		if err != nil {
-			return true
-		}
+	asofTime, ok := parseDBTime(asof)
+	if !ok {
+		return true
 	}
 	if item.ValidFrom != nil && *item.ValidFrom != "" {
-		vf, err := time.Parse(time.RFC3339Nano, *item.ValidFrom)
-		if err == nil && vf.After(asofTime) {
+		vf, ok := parseDBTime(*item.ValidFrom)
+		if ok && vf.After(asofTime) {
 			return false
 		}
 	}
 	if item.ValidTo != nil && *item.ValidTo != "" {
-		vt, err := time.Parse(time.RFC3339Nano, *item.ValidTo)
-		if err == nil && !vt.After(asofTime) {
+		vt, ok := parseDBTime(*item.ValidTo)
+		if ok && !vt.After(asofTime) {
 			return false
 		}
 	}
@@ -274,6 +318,8 @@ func FormatPackExplain(p *PackResult) string {
 			"project_relevance",
 			"session_relevance",
 			"domain_relevance",
+			"file_relevance",
+			"task_relevance",
 			"kind_priority",
 			"classification_weight",
 			"recency_boost",
@@ -281,6 +327,7 @@ func FormatPackExplain(p *PackResult) string {
 			"structural_weight",
 			"relation_weight",
 			"usage_weight",
+			"outcome_weight",
 			"stale_penalty",
 			"superseded_penalty",
 			"expiry_penalty",

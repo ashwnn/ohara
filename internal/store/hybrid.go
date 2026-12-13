@@ -41,21 +41,25 @@ type ollamaChatResponse struct {
 // hybridEnabled returns true when the store should use hybrid (FTS5 + vector) retrieval.
 // It checks both explicit "hybrid" mode and "auto" mode (when embeddings are reachable).
 func (s *Store) hybridEnabled() bool {
+	return s.effectiveRetrievalMode() == "hybrid"
+}
+
+func (s *Store) effectiveRetrievalMode() string {
 	mode := strings.ToLower(strings.TrimSpace(s.cfg.RetrievalMode))
-	autoMode := strings.ToLower(strings.TrimSpace(s.cfg.RetrievalAutoMode))
-
-	// Explicit "hybrid" mode — always use hybrid if backend is available.
-	if mode == "hybrid" {
-		return s.hybridBackendAvailable()
+	if mode == "" || mode == "auto" {
+		mode = strings.ToLower(strings.TrimSpace(s.cfg.RetrievalAutoMode))
 	}
-
-	// "auto" mode — use hybrid if embeddings are reachable.
-	if mode == "auto" || autoMode == "auto" || autoMode == "" {
-		avail := s.checkHybridAvailability()
-		return avail.EmbeddingsAvailable
+	switch mode {
+	case "hybrid", "embedding":
+		if s.hybridBackendAvailable() {
+			return "hybrid"
+		}
+	case "", "auto":
+		if s.checkHybridAvailability().EmbeddingsAvailable {
+			return "hybrid"
+		}
 	}
-
-	return false
+	return "fts5"
 }
 
 // hybridBackendAvailable returns true if the configured embedding backend is
@@ -75,36 +79,35 @@ func (s *Store) hybridBackendAvailable() bool {
 
 // ResolvedRetrievalMode returns the effective retrieval mode after auto-detection.
 // For "auto" mode, it probes the embedding backend and returns "hybrid" if reachable,
-// or "fts5" if not. For explicit modes ("fts5", "hybrid"), it returns the mode as-is.
+// or "fts5" if not. Explicit hybrid requires a supported backend.
 func (s *Store) ResolvedRetrievalMode() string {
-	mode := strings.ToLower(strings.TrimSpace(s.cfg.RetrievalMode))
-	autoMode := strings.ToLower(strings.TrimSpace(s.cfg.RetrievalAutoMode))
-
-	if mode == "auto" || autoMode == "auto" || autoMode == "" {
-		avail := s.checkHybridAvailability()
-		if avail.EmbeddingsAvailable {
-			return "hybrid"
-		}
-		return "fts5"
-	}
-	if mode == "hybrid" || mode == "fts5" {
-		return mode
-	}
-	return "fts5"
+	return s.effectiveRetrievalMode()
 }
 
 // hybridAvailability describes whether hybrid retrieval is operational.
 type hybridAvailability struct {
-	Enabled            bool   `json:"enabled"`
-	Backend            string `json:"backend"`
-	EmbeddingsAvailable bool  `json:"embeddings_available"`
-	Reason             string `json:"reason,omitempty"`
+	Enabled             bool   `json:"enabled"`
+	Backend             string `json:"backend"`
+	EmbeddingsAvailable bool   `json:"embeddings_available"`
+	Reason              string `json:"reason,omitempty"`
 }
 
 // checkHybridAvailability probes the configured embedding backend and returns
 // availability status. This can be used to auto-detect whether hybrid should be
 // enabled without requiring explicit OHARA_RETRIEVAL_MODE=hybrid.
 func (s *Store) checkHybridAvailability() hybridAvailability {
+	s.availabilityMu.Lock()
+	defer s.availabilityMu.Unlock()
+	if time.Since(s.availabilityAt) < time.Minute {
+		return s.availability
+	}
+	result := s.probeHybridAvailability()
+	s.availability = result
+	s.availabilityAt = time.Now()
+	return result
+}
+
+func (s *Store) probeHybridAvailability() hybridAvailability {
 	backend := strings.ToLower(strings.TrimSpace(s.cfg.EmbeddingBackend))
 	result := hybridAvailability{Backend: backend}
 
@@ -316,6 +319,23 @@ func deterministicTestEmbedding(text string, dim int) []float32 {
 		vec[i] *= scale
 	}
 	return vec
+}
+
+// IndexEmbeddings indexes the requested memories, stopping at the first error.
+func (s *Store) IndexEmbeddings(ids []int64) (int, error) {
+	if !s.hybridEnabled() {
+		return 0, fmt.Errorf("embedding indexing requires hybrid retrieval")
+	}
+	for i, id := range ids {
+		var title, body string
+		if err := s.db.QueryRow("SELECT title, body FROM memory_items WHERE id = ?", id).Scan(&title, &body); err != nil {
+			return i, fmt.Errorf("load memory %d: %w", id, err)
+		}
+		if err := s.indexMemoryEmbedding(id, title+"\n"+body); err != nil {
+			return i, fmt.Errorf("index memory %d: %w", id, err)
+		}
+	}
+	return len(ids), nil
 }
 
 func (s *Store) indexMemoryEmbedding(memoryID int64, text string) error {
@@ -574,7 +594,7 @@ func (s *Store) vectorSearchVec0Memories(
 		args = append(args, status)
 
 		if originalStatus == "" || originalStatus == MemoryStatusActive {
-			q += " AND (mi.expires_at IS NULL OR mi.expires_at = '' OR mi.expires_at > datetime('now'))"
+			q += " AND " + notExpiredSQL("mi")
 			q += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
 		}
 		if projectID != "" {
@@ -594,15 +614,15 @@ func (s *Store) vectorSearchVec0Memories(
 			args = append(args, domain)
 		}
 		if filters.asof != "" {
-			q += " AND (mi.valid_from IS NULL OR mi.valid_from <= ?) AND (mi.valid_to IS NULL OR mi.valid_to > ?)"
+			q += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
 			args = append(args, filters.asof, filters.asof)
 		}
 		if filters.since != "" {
-			q += " AND mi.updated_at >= ?"
+			q += " AND julianday(mi.updated_at) >= julianday(?)"
 			args = append(args, filters.since)
 		}
 		if filters.ingestedAsof != "" {
-			q += " AND mi.ingested_at <= ?"
+			q += " AND julianday(mi.ingested_at) <= julianday(?)"
 			args = append(args, filters.ingestedAsof)
 		}
 		if filters.sessionID != "" {
@@ -746,7 +766,7 @@ func (s *Store) vectorSearchMemories(
 	args := []any{status}
 
 	if originalStatus == "" || originalStatus == MemoryStatusActive {
-		sqlQ += " AND (mi.expires_at IS NULL OR mi.expires_at = '' OR mi.expires_at > datetime('now'))"
+		sqlQ += " AND " + notExpiredSQL("mi")
 		sqlQ += " AND (mi.superseded_by IS NULL OR mi.superseded_by = 0)"
 	}
 	if projectID != "" {
@@ -766,15 +786,15 @@ func (s *Store) vectorSearchMemories(
 		args = append(args, domain)
 	}
 	if filters.asof != "" {
-		sqlQ += " AND (mi.valid_from IS NULL OR mi.valid_from <= ?) AND (mi.valid_to IS NULL OR mi.valid_to > ?)"
+		sqlQ += " AND (mi.valid_from IS NULL OR julianday(mi.valid_from) <= julianday(?)) AND (mi.valid_to IS NULL OR julianday(mi.valid_to) > julianday(?))"
 		args = append(args, filters.asof, filters.asof)
 	}
 	if filters.since != "" {
-		sqlQ += " AND mi.updated_at >= ?"
+		sqlQ += " AND julianday(mi.updated_at) >= julianday(?)"
 		args = append(args, filters.since)
 	}
 	if filters.ingestedAsof != "" {
-		sqlQ += " AND mi.ingested_at <= ?"
+		sqlQ += " AND julianday(mi.ingested_at) <= julianday(?)"
 		args = append(args, filters.ingestedAsof)
 	}
 	if filters.sessionID != "" {
