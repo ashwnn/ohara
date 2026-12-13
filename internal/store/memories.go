@@ -839,6 +839,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 	if err != nil {
 		return nil, err
 	}
+	var fallbackStrength map[int64]float64
 	if len(items) == 0 && ftsFallbackQuery != "" && ftsFallbackQuery != ftsQuery {
 		fallbackItems, fallbackErr := runFTS(ftsFallbackQuery, max(30, limit*6))
 		if fallbackErr == nil {
@@ -907,7 +908,9 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 				return scored[i].score > scored[j].score
 			})
 			items = make([]MemoryItem, 0, len(scored))
+			fallbackStrength = make(map[int64]float64, len(scored))
 			for _, score := range scored {
+				fallbackStrength[score.item.ID] = score.score / scored[0].score
 				items = append(items, score.item)
 			}
 			if len(items) > limit {
@@ -921,7 +924,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		if err == nil {
 			vectorItems, vectorErr := s.vectorSearchMemories(qVec, filter, limit*2)
 			if vectorErr == nil && len(vectorItems) > 0 {
-				items = s.fuseHybridRRF(items, vectorItems, 60)
+				items = s.fuseHybridRRF(items, vectorItems, 60, fallbackStrength)
 				if len(items) > limit {
 					items = items[:limit]
 				}

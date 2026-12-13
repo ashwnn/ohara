@@ -380,7 +380,7 @@ func (s *Store) indexMemoryEmbedding(memoryID int64, text string) error {
 	return nil
 }
 
-func (s *Store) fuseHybridRRF(ftsItems, vectorItems []MemoryItem, rankConstant int) []MemoryItem {
+func (s *Store) fuseHybridRRF(ftsItems, vectorItems []MemoryItem, rankConstant int, fallbackStrength map[int64]float64) []MemoryItem {
 	if len(ftsItems) == 0 && len(vectorItems) == 0 {
 		return nil
 	}
@@ -415,6 +415,9 @@ func (s *Store) fuseHybridRRF(ftsItems, vectorItems []MemoryItem, rankConstant i
 		if rank, ok := ftsRank[id]; ok {
 			rrfScore += 1.0 / float64(rankConstant+rank)
 			lexicalBonus = s.cfg.Scoring.HybridLexicalBonus
+			if strength, partial := fallbackStrength[id]; partial {
+				lexicalBonus *= strength
+			}
 			if maxFTSBaseScore > 0 {
 				lexicalBonus += (ftsBaseScore[id] / maxFTSBaseScore) * s.cfg.Scoring.HybridLexicalScoreBonus
 			}
