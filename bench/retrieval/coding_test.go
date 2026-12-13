@@ -249,7 +249,7 @@ func (f codingFixture) evaluate(t *testing.T, scenario codingScenario) {
 			if len(pack.MemoryItems) > 0 {
 				nonemptyPack++
 			}
-			if len(pack.MemoryItems) != 0 || pack.Pack != "" || pack.TokenCount != 0 || len(prime.MemoryItems) != 0 {
+			if len(pack.MemoryItems) != 0 || pack.Pack != "" || pack.TokenCount != 0 || len(prime.MemoryItems) != 0 || prime.Pack != "" || prime.TokenCount != 0 {
 				t.Errorf("%q: expected empty context", query)
 			}
 			continue

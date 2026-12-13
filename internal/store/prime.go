@@ -110,6 +110,9 @@ func (s *Store) BuildPrime(p PackParams, format string, showActor bool) (string,
 	var output string
 	switch format {
 	case "", "md":
+		if result.ItemCount == 0 && strings.TrimSpace(p.Task) != "" {
+			return "", result, nil
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "## Ohara Context: %s", p.ProjectID)
 		if p.Domain != "" {
