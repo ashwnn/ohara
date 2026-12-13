@@ -8,7 +8,7 @@ for "which component owns persistence".
 ## Reproduce
 
 Run from the repository root in PowerShell. The measured code was
-`182e24c` on Windows amd64 with Go 1.27.4.
+`1d93d0a` on Windows amd64 with Go 1.27.4.
 
 ```powershell
 go version
@@ -36,19 +36,81 @@ ratios are truncated to three decimal places. Tests use the unrounded values.
 | Session isolation | hybrid | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 0.666 |
 | Expired or archived | fts5 | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 0.691 |
 | Expired or archived | hybrid | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 0.691 |
-| Task relevance | fts5 | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 0.701 |
-| Task relevance | hybrid | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 0.701 |
+| Task relevance | fts5 | 4 | 1.000 | 1.000 | 1.000 | 0.875 | 0.621 |
+| Task relevance | hybrid | 4 | 1.000 | 1.000 | 1.000 | 0.875 | 0.621 |
+| Multi-aspect task | fts5 | 3 | 1.000 | 1.000 | 1.000 | 0.888 | 0.651 |
+| Multi-aspect task | hybrid | 3 | 1.000 | 1.000 | 1.000 | 0.888 | 0.651 |
 | Abstention | fts5 | 5 | n/a | n/a | n/a | n/a | n/a |
 | Abstention | hybrid | 5 | n/a | n/a | n/a | n/a | n/a |
 
 Abstention has no relevant IDs. The useful measurement is how often a
 negative request returned anything. All negative packs and Markdown primes
 had zero tokens. A search hit does not imply injection.
+The separate retrieval fixture gates abstention on no expected or forbidden
+search hits and an empty task pack; nonempty explicit searches are reported
+separately without a score threshold.
 
 | Mode | Nonempty searches | Nonempty packs | Nonempty Markdown primes |
 | --- | ---: | ---: | ---: |
 | fts5 | 3/5 | 0/5 | 0/5 |
 | hybrid | 4/5 | 0/5 | 0/5 |
+
+## Task selection trade-off
+
+Task packs keep candidates whose term overlap is at least half the best
+match (and at least two distinct terms for multi-term tasks). An earlier
+revision kept only candidates tied for the best overlap. On this fixture
+that rule scored 1.000 pack precision on both task scenarios, but it
+depends on every relevant memory sharing the same number of task terms.
+The half-best rule passes all gates at the cost shown above: one extra
+related webhook memory in one task query and one multi-aspect query.
+
+## Regression check against curated benchmarks
+
+Stricter selection must not cost recall elsewhere. These are the existing
+curated fixtures, run per commit with `-enforce=false` so that every metric
+is reported. Values are passed cases, Recall@5 and MRR. `ccc91c7` is the
+starting store, `780277c` is the first revision of this work, and `1d93d0a`
+is the measured code.
+
+| Benchmark | Mode | `ccc91c7` | `780277c` | `1d93d0a` |
+| --- | --- | --- | --- | --- |
+| LongMemEval curated (30) | fts5 | 30, 1.000, 1.000 | 30, 1.000, 0.983 | 30, 1.000, 0.983 |
+| LongMemEval curated (30) | hybrid | 30, 1.000, 0.803 | 30, 1.000, 0.967 | 30, 1.000, 0.967 |
+| LoCoMo curated (10) | fts5 | 8, 0.800, 0.550 | 7, 0.700, 0.520 | 8, 0.800, 0.545 |
+| LoCoMo curated (10) | hybrid | 9, 0.900, 0.528 | 9, 0.900, 0.653 | 9, 0.900, 0.603 |
+| BEAM curated (28) | fts5 | 22, 0.786, 0.688 | 18, 0.643, 0.589 | 22, 0.786, 0.688 |
+| BEAM curated (28) | hybrid | 23, 0.821, 0.667 | 21, 0.750, 0.643 | 23, 0.821, 0.667 |
+
+`780277c` made explicit search return nothing when a query shared a single
+term with the corpus, which cost BEAM and LoCoMo probes such as "What is
+Ohara's policy on CGO?". `1d93d0a` keeps explicit search best-effort and
+applies abstention only to task packs. BEAM matches the starting store in
+both modes. LoCoMo fts5 recovers the lost probe, with MRR 0.545 against
+0.550. LongMemEval fts5 still ranks one question second rather than first,
+and LoCoMo hybrid MRR sits between the two earlier commits.
+
+The [retrieval fixture](bench/fixtures/retrieval_fixture.json) at `1d93d0a`:
+
+| Mode | Recall@1 | Recall@3 | MRR | Abstention false positives | Nonempty search on abstention | Passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fts5 | 0.831 | 0.983 | 0.904 | 0.000 | 0.667 | 68/70 |
+| hybrid-deterministic | 0.847 | 0.983 | 0.912 | 0.000 | 0.833 | 69/70 |
+
+Reproduce for one commit (PowerShell, from a checkout of that commit):
+
+```powershell
+foreach ($r in "run-longmemeval","run-locomo","run-beam","run-retrieval") { go build -o "$env:TEMP/$r.exe" "./bench/cmd/$r" }
+foreach ($m in "fts5","hybrid") {
+  & "$env:TEMP/run-longmemeval.exe" -fixture bench/longmemeval/fixture.json -dataset "" -enforce=false -skip-latency -json -mode $m
+  & "$env:TEMP/run-locomo.exe" -enforce=false -skip-latency -json -mode $m
+  & "$env:TEMP/run-beam.exe" -enforce=false -skip-latency -json -mode $m
+}
+& "$env:TEMP/run-retrieval.exe" -enforce=false -sweep
+```
+
+Read `overall_metrics` in each JSON report. All hybrid figures use the
+deterministic hash embedder and say nothing about semantic retrieval.
 
 ## What the tests measure
 
@@ -71,6 +133,8 @@ with little linguistic diversity.
   instruction with current replacements. Repository drift is outside this test.
 - Webhook tasks distinguish retry jitter, deduplication and signature
   verification. The broad retry request needs both retry memories.
+- Multi-aspect tasks each span two unrelated decisions, such as retry jitter
+  plus signature checks. Keeping only the single best match fails them.
 
 **Hybrid uses the deterministic hash embedder.** Ollama was unreachable
 during this run. The benchmark calls [IndexEmbeddings](internal/store/hybrid.go)

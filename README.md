@@ -44,8 +44,8 @@ an embedding service. See [CLI tests](cmd/ohara/main_test.go)
 | Prepare a prompt | CLI `prime` or MCP `mem_prime`, with Markdown, JSON and XML output | [CLI format tests](cmd/ohara/main_test.go) and [MCP format tests](internal/mcp/mcp_test.go) |
 | Request a task pack | CLI `pack`, MCP `mem_pack` or HTTP `POST /pack` | [TestTaskPackAndPrimeCLI](cmd/ohara/main_test.go), [TestTaskPackMCPTrustAndSession](internal/mcp/mcp_test.go), [TestTaskPackHTTP](internal/server/server_test.go) |
 
-Use `--task` to narrow a pack or prime request. Selection favors the strongest
-shared terms. A task can return nothing, even with room left in the budget.
+Use `--task` to narrow a pack or prime request. Selection keeps memories
+that share at least half as many task terms as the strongest match. A task can return nothing, even with room left in the budget.
 Omit the task for a general briefing. Use `--explain` for diagnostics.
 [Selection tests](internal/store/task_context_test.go) and
 [abstention tests](internal/store/task_evidence_test.go) cover these choices.

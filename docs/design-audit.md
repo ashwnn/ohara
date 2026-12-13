@@ -65,13 +65,12 @@ deterministic hybrid. Apply these gates separately to each mode.
 - [Lexical scoring](../internal/store/memories.go) now uses `1 - fts.rank`.
   The old formula gave a negative score to an exact rare identifier.
   Correcting it exposed unrelated OR matches previously hidden by low scores.
-  On fallback, common coding verbs cannot be the only evidence for a
-  multi-term query. Longer queries need independent matches in at least one
-  candidate. Secondary results remain available. [Hybrid fusion](../internal/store/hybrid.go)
+  Explicit search no longer applies the sparse-fallback abstention filter;
+  task context enforces a separate minimum overlap. [Hybrid fusion](../internal/store/hybrid.go)
   scales the fallback lexical bonus by relative term overlap.
   [Regression tests](../internal/store/lexical_score_test.go) cover these failures.
-- [Task selection](../internal/store/pack_scoring.go) keeps the highest
-  overlap among eligible search hits. It requires at least two distinct query
+- [Task selection](../internal/store/pack_scoring.go) restricts eligible search
+  hits by overlap relative to the best match. It requires at least two distinct query
   terms for multi-term tasks and a match for a single term. Matching considers
   title, body, tags and trigger after trust filtering, with simple plural
   variants. [Pack selection](../internal/store/pack.go) drops other sessions'
@@ -94,7 +93,7 @@ fixture before and after the changes. All four criteria passed.
 | Criterion | Evidence in both modes |
 | --- | --- |
 | Ranked retrieval | Architecture Recall@3 and MRR@3 were 0.800. Both were 1.000 in each other positive scenario. |
-| Pack quality | Minimum scenario recall and precision were 0.800. Efficiency ranged from 0.558 to 0.701. No pack exceeded the requested budget. |
+| Pack quality | Minimum scenario recall and precision were 0.800. Efficiency ranged from 0.558 to 0.691. No pack exceeded the requested budget. |
 | Isolation and abstention | Zero forbidden results. Negative tasks producing a nonempty pack fell from 5/5 to 0/5 per mode. |
 | Reproducible evidence | The hybrid run indexed every record. A pattern outside the strict FTS result appeared in hybrid. The README links to the tests and drops unsupported release, speed, sync and productivity claims. |
 
@@ -102,6 +101,34 @@ My interpretation is that the strongest case for Ohara is selective recall of
 explicit decisions inside a known project. On the webhook tasks, FTS5 already
 had MRR@3 of 1.000 while only 0.151 of pack tokens were relevant under this
 metric. Improving search rank alone could not solve that problem.
+
+## Follow-up review
+
+A second pass re-ran the existing curated benchmarks at the starting commit
+and after the first revision of this work (see the
+[regression check](../BENCHMARKS.md#regression-check-against-curated-benchmarks)).
+The first revision had added a sparse-overlap filter to explicit search.
+It passed the coding gates but returned nothing for real questions that
+share one rare term with the corpus, such as "What is Ohara's policy on CGO?".
+BEAM fell from 22 to 18 passing probes in fts5 and from 23 to 21 in hybrid,
+and LoCoMo fts5 from 8 to 7. The coding suite logged search abstention without
+gating it, so its gates did not catch the loss.
+
+Measured on these fixtures, query-term coverage cannot separate
+out-of-domain requests from sparse genuine ones. BEAM p-009 shares one of
+five terms with its corpus, and so does the out-of-domain retrieval case
+abs_06. The revision therefore keeps explicit search best-effort and applies
+abstention only to task packs, where text is injected without being asked
+for. The legacy `search_abstain` cases now gate on expected or forbidden
+search hits and on an empty task pack for the same query. Their former
+`max_top_score` ceilings were calibrated to the replaced `1/(1+rank)`
+formula, and none of the results that broke them were forbidden memories.
+
+The best-overlap-only task rule was replaced by a half-of-best threshold
+after adding multi-aspect tasks. Both rules passed every gate. The
+half-best rule trades some precision on single-topic tasks (0.875 against
+1.000) for not depending on every relevant memory sharing the same number
+of task terms.
 
 ## What remains unproven
 
@@ -120,3 +147,6 @@ metric. Improving search rank alone could not solve that problem.
   tasks with no memory, a checked-in decision log and Ohara. Grade patches
   with hidden tests and record total prompt tokens and stale advice followed.
   LongMemEval-S hybrid remains invalid. No official dataset run was made.
+- Fallback search over queries with twelve or more terms still requires two
+  matching terms per result. A long question whose only match is one rare
+  identifier returns nothing.
