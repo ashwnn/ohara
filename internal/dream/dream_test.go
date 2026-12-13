@@ -112,6 +112,126 @@ func TestRunCuesIncremental(t *testing.T) {
 	}
 }
 
+func TestRunCuesTruncatesExcessKeywords(t *testing.T) {
+	s := testStore(t)
+	id := addMemory(t, s, store.AddMemoryParams{Title: "Storage boundary", Body: "Keep SQL inside the repository package."})
+	server, calls := fakeLLM(t, func(string) string {
+		return `{"questions":["q1","q2","q3","q4"],"keywords":["k1","k2","k3","k4","k5","k6","k7","k8","k9","k10"]}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+	if err != nil || report.Processed != 1 || report.CuesWritten != 1 || report.Errors != 0 || calls.Load() != 1 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+	item, err := s.GetMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "q1\nq2\nq3\nq4\nk1\nk2\nk3\nk4\nk5\nk6\nk7\nk8"
+	if item.DreamKeys != want {
+		t.Fatalf("stored cues=%q, want %q", item.DreamKeys, want)
+	}
+}
+
+func TestRunCuesFiltersInvalidKeywordsBeforeTruncation(t *testing.T) {
+	s := testStore(t)
+	id := addMemory(t, s, store.AddMemoryParams{Title: "Storage boundary", Body: "Keep SQL inside the repository package."})
+	oversize := strings.Repeat("x", 501)
+	payload, err := json.Marshal(map[string]any{
+		"questions": []string{"q1", "q2", "q3", "q4"},
+		"keywords":  []string{"k1", "", "k2", oversize, "k3", "k4", "k5", "k6", "k7", "k8", "k9"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, calls := fakeLLM(t, func(string) string { return string(payload) })
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+	if err != nil || report.Processed != 1 || report.CuesWritten != 1 || report.Errors != 0 || calls.Load() != 1 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+	item, err := s.GetMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "q1\nq2\nq3\nq4\nk1\nk2\nk3\nk4\nk5\nk6\nk7\nk8"
+	if item.DreamKeys != want {
+		t.Fatalf("stored cues=%q, want %q", item.DreamKeys, want)
+	}
+}
+
+func TestRunCuesRejectsInvalidQuestions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		questions []string
+	}{
+		{name: "three questions", questions: []string{"q1", "q2", "q3"}},
+		{name: "five questions", questions: []string{"q1", "q2", "q3", "q4", "q5"}},
+		{name: "empty question", questions: []string{"q1", " \t", "q3", "q4"}},
+		{name: "oversize question", questions: []string{strings.Repeat("x", 501), "q2", "q3", "q4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			id := addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})
+			payload, err := json.Marshal(map[string]any{"questions": tc.questions, "keywords": []string{"database"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, calls := fakeLLM(t, func(string) string { return string(payload) })
+			report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+			if err != nil || report.Processed != 1 || report.CuesWritten != 0 || report.Errors != 1 || calls.Load() != 2 {
+				t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+			}
+			item, err := s.GetMemory(id)
+			if err != nil || item.DreamKeys != "" {
+				t.Fatalf("invalid cues were stored: %+v err=%v", item, err)
+			}
+		})
+	}
+}
+
+func TestRunCuesReprocessesVersionOneCues(t *testing.T) {
+	s := testStore(t)
+	id := addMemory(t, s, store.AddMemoryParams{Title: "Storage boundary", Body: "Keep SQL inside the repository package."})
+	item, err := s.GetMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDreamKeys(id, "old cue", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDreamed(id, "cues", 1, item.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	server, calls := fakeLLM(t, func(string) string {
+		return `{"questions":["q1","q2","q3","q4"],"keywords":["database"]}`
+	})
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1", Model: "test-model", Ops: []string{"cues"}})
+	if err != nil || report.Processed != 1 || report.CuesWritten != 1 || report.Errors != 0 || calls.Load() != 1 {
+		t.Fatalf("report=%+v calls=%d err=%v", report, calls.Load(), err)
+	}
+	item, err = s.GetMemory(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "q1\nq2\nq3\nq4\ndatabase"; item.DreamKeys != want {
+		t.Fatalf("stored cues=%q, want %q", item.DreamKeys, want)
+	}
+	var dreamVersion int
+	if err := s.QueryRow(`SELECT dream_version FROM memory_items WHERE id = ?`, id).Scan(&dreamVersion); err != nil || dreamVersion != 2 {
+		t.Fatalf("dream_version=%d err=%v, want 2", dreamVersion, err)
+	}
+	var progressVersion int
+	if err := s.QueryRow(`SELECT prompt_version FROM dream_progress WHERE memory_id = ? AND op = 'cues'`, id).Scan(&progressVersion); err != nil || progressVersion != 2 {
+		t.Fatalf("prompt_version=%d err=%v, want 2", progressVersion, err)
+	}
+}
+
+func TestPromptVersions(t *testing.T) {
+	versions := PromptVersions()
+	if versions["cues"] != 2 || versions["facts"] != 1 || versions["supersede"] != 1 {
+		t.Fatalf("prompt versions=%+v, want cues=2 facts=1 supersede=1", versions)
+	}
+}
+
 func TestRunFactsGroundingAndDedupe(t *testing.T) {
 	s := testStore(t)
 	source := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindPostmortem, Title: "Transcript",
