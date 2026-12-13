@@ -110,6 +110,12 @@ type RunOptions struct {
 	Sweep           bool       // when true, runs across all supported modes
 	Workers         int        // number of concurrent query workers (0 = runtime default)
 	JudgePassScore  float64    // minimum score needed for judge-based pass (0 = default)
+
+	// Per-question protocol options (RunPerQuestion only; RunBenchmark ignores them).
+	Protocol     string           // ProtocolPerQuestion or ProtocolGlobal (informational for callers/CLI)
+	Sample       int              // if > 0, stratified sample of N questions by question_type
+	Seed         int64            // sampling seed (0 = DefaultSampleSeed)
+	PreRetrieval PreRetrievalHook // optional hook run after seeding each per-question store (nil = no-op)
 }
 
 // SweepMode defines a single mode config for LongMemEval sweeps.
