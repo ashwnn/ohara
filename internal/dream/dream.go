@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ashwnn/ohara/internal/redact"
 	"github.com/ashwnn/ohara/internal/store"
 	"github.com/ashwnn/ohara/internal/token"
 )
@@ -27,22 +28,31 @@ type Options struct {
 }
 
 type Report struct {
-	Processed             int           `json:"processed"`
-	CuesWritten           int           `json:"cues_written"`
-	FactsCreated          int           `json:"facts_created"`
-	FactsRejected         int           `json:"facts_rejected"`
-	SupersessionsProposed int           `json:"supersessions_proposed"`
-	SupersessionsApplied  int           `json:"supersessions_applied"`
-	Errors                int           `json:"errors"`
-	PromptTokens          int           `json:"prompt_tokens"`
-	CompletionTokens      int           `json:"completion_tokens"`
-	Wall                  time.Duration `json:"wall"`
+	Processed             int              `json:"processed"`
+	CuesWritten           int              `json:"cues_written"`
+	FactsCreated          int              `json:"facts_created"`
+	FactsRejected         int              `json:"facts_rejected"`
+	SupersessionsProposed int              `json:"supersessions_proposed"`
+	SupersessionsApplied  int              `json:"supersessions_applied"`
+	Errors                int              `json:"errors"`
+	PromptTokens          int              `json:"prompt_tokens"`
+	CompletionTokens      int              `json:"completion_tokens"`
+	Wall                  time.Duration    `json:"wall"`
+	ErrorDetails          []OperationError `json:"error_details,omitempty"`
+}
+
+type OperationError struct {
+	MemoryID int64  `json:"memory_id"`
+	Op       string `json:"op"`
+	Message  string `json:"message"`
 }
 
 const (
 	cuesVersion      = 1
 	factsVersion     = 1
 	supersedeVersion = 1
+	maxErrorDetails  = 20
+	maxErrorLength   = 512
 )
 
 type runner struct {
@@ -171,6 +181,8 @@ send:
 		err := r.store.EnqueueDreamJob(item.ID, stateOp)
 		r.dbMu.Unlock()
 		if err != nil {
+			report.Errors++
+			addErrorDetail(report, item.ID, op, err)
 			enqueueErr = fmt.Errorf("enqueue %s job: %w", op, err)
 			break
 		}
@@ -194,6 +206,10 @@ send:
 		report.Errors += result.Errors
 		report.PromptTokens += result.PromptTokens
 		report.CompletionTokens += result.CompletionTokens
+		remaining := maxErrorDetails - len(report.ErrorDetails)
+		if remaining > 0 {
+			report.ErrorDetails = append(report.ErrorDetails, result.ErrorDetails[:min(remaining, len(result.ErrorDetails))]...)
+		}
 		if result.err != nil {
 			enqueueErr = errors.Join(enqueueErr, result.err)
 		}
@@ -207,6 +223,8 @@ func (r *runner) process(ctx context.Context, op, stateOp string, version int, i
 	claimed, err := r.store.ClaimDreamJob(item.ID, stateOp)
 	r.dbMu.Unlock()
 	if err != nil {
+		result.Errors++
+		addErrorDetail(&result.Report, item.ID, op, err)
 		result.err = fmt.Errorf("claim %s job: %w", op, err)
 		return result
 	}
@@ -222,16 +240,37 @@ func (r *runner) process(ctx context.Context, op, stateOp string, version int, i
 	case "supersede":
 		err = r.supersede(ctx, item, &result)
 	}
-	if err != nil && result.Errors == 0 {
-		result.Errors++
+	if err != nil {
+		if result.Errors == 0 {
+			result.Errors++
+			addErrorDetail(&result.Report, item.ID, op, err)
+		}
 	}
 	r.dbMu.Lock()
 	finishErr := r.store.FinishDreamJob(item.ID, stateOp, version, item.UpdatedAt, err)
 	r.dbMu.Unlock()
 	if finishErr != nil {
+		result.Errors++
+		addErrorDetail(&result.Report, item.ID, op, finishErr)
 		result.err = fmt.Errorf("finish %s job: %w", op, finishErr)
 	}
 	return result
+}
+
+func addErrorDetail(report *Report, memoryID int64, op string, err error) {
+	if len(report.ErrorDetails) >= maxErrorDetails {
+		return
+	}
+	message := err.Error()
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		message = strings.ReplaceAll(message, urlErr.URL, "[endpoint]")
+	}
+	message = redact.Redact(message)
+	if chars := []rune(message); len(chars) > maxErrorLength {
+		message = string(chars[:maxErrorLength]) + "..."
+	}
+	report.ErrorDetails = append(report.ErrorDetails, OperationError{MemoryID: memoryID, Op: op, Message: message})
 }
 
 func addUsage(result *taskResult, u usage) {

@@ -87,6 +87,7 @@ Choose supersedes only if the newer memory replaces the older one, not merely if
 		addUsage(result, u)
 		if err != nil {
 			result.Errors++
+			addErrorDetail(&result.Report, item.ID, "supersede", err)
 			failures = errors.Join(failures, err)
 			continue
 		}
@@ -98,6 +99,7 @@ Choose supersedes only if the newer memory replaces the older one, not merely if
 		r.dbMu.Unlock()
 		if err != nil {
 			result.Errors++
+			addErrorDetail(&result.Report, item.ID, "supersede", err)
 			failures = errors.Join(failures, err)
 		}
 	}

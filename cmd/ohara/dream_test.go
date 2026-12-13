@@ -113,7 +113,13 @@ func TestDreamCLIPartialFailureReturnsReport(t *testing.T) {
 	err = executeDream(context.Background(), cfg, []string{"--ops", "cues", "--url", server.URL, "--json"}, &output)
 	var report dream.Report
 	if err == nil || !strings.Contains(err.Error(), "memory_jobs.last_error") ||
-		json.Unmarshal(output.Bytes(), &report) != nil || report.Errors != 1 {
+		json.Unmarshal(output.Bytes(), &report) != nil || report.Errors != 1 || len(report.ErrorDetails) != 1 ||
+		report.ErrorDetails[0].Op != "cues" {
 		t.Fatalf("json=%s report=%+v err=%v", output.String(), report, err)
+	}
+	output.Reset()
+	err = executeDream(context.Background(), cfg, []string{"--ops", "cues", "--url", server.URL}, &output)
+	if err == nil || !strings.Contains(output.String(), "memory #") || !strings.Contains(output.String(), "cues:") {
+		t.Fatalf("text report=%s err=%v", output.String(), err)
 	}
 }

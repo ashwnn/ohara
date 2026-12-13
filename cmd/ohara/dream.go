@@ -97,6 +97,12 @@ func executeDream(ctx context.Context, cfg store.Config, args []string, out io.W
 			report.SupersessionsProposed, report.SupersessionsApplied, report.Errors,
 			report.PromptTokens, report.CompletionTokens, report.Wall); err != nil {
 			return errors.Join(runErr, fmt.Errorf("write dream report: %w", err))
+		} else {
+			for _, detail := range report.ErrorDetails {
+				if _, err := fmt.Fprintf(out, "  memory #%d %s: %s\n", detail.MemoryID, detail.Op, detail.Message); err != nil {
+					return errors.Join(runErr, fmt.Errorf("write dream report: %w", err))
+				}
+			}
 		}
 	}
 	if runErr == nil && report != nil && report.Errors > 0 {

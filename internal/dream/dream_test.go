@@ -198,6 +198,89 @@ func TestMalformedJSONRetriesOnce(t *testing.T) {
 	}
 }
 
+func TestReportIncludesBoundedRedactedOperationErrors(t *testing.T) {
+	s := testStore(t)
+	for i := range 23 {
+		addMemory(t, s, store.AddMemoryParams{Title: fmt.Sprintf("Note %d", i), Body: "Storage note."})
+	}
+	secret := "sk-" + strings.Repeat("a", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("server does not support hijacking")
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/" + secret,
+		Ops: []string{"cues"}, Concurrency: 4})
+	if err != nil || report.Processed != 23 || report.Errors != 23 {
+		t.Fatalf("report=%+v err=%v", report, err)
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output struct {
+		ErrorDetails []struct {
+			MemoryID int64  `json:"memory_id"`
+			Op       string `json:"op"`
+			Message  string `json:"message"`
+		} `json:"error_details"`
+	}
+	if err := json.Unmarshal(data, &output); err != nil {
+		t.Fatal(err)
+	}
+	if len(output.ErrorDetails) != 20 {
+		t.Fatalf("error details count=%d, want 20", len(output.ErrorDetails))
+	}
+	seen := map[int64]bool{}
+	for _, detail := range output.ErrorDetails {
+		if detail.MemoryID == 0 || seen[detail.MemoryID] || detail.Op != "cues" ||
+			(!strings.Contains(detail.Message, "[SECRET]") && !strings.Contains(detail.Message, "[endpoint]")) ||
+			strings.Contains(detail.Message, secret) {
+			t.Errorf("invalid or insufficiently redacted detail for memory %d, op %q", detail.MemoryID, detail.Op)
+		}
+		seen[detail.MemoryID] = true
+	}
+}
+
+func TestReportErrorDetailsForFactsAndSupersede(t *testing.T) {
+	for _, op := range []string{"facts", "supersede"} {
+		t.Run(op, func(t *testing.T) {
+			s := testStore(t)
+			if op == "facts" {
+				addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindPostmortem, Title: "Transcript",
+					Body: strings.Repeat("The repository stores invoices after transactions commit. ", 100)})
+			} else {
+				for i, body := range []string{"Use a local cache.", "Use a Redis cache."} {
+					id := addMemory(t, s, store.AddMemoryParams{Kind: store.MemoryKindDecision, Title: "Cache backend", Body: body})
+					if _, err := s.Exec(`UPDATE memory_items SET created_at = ? WHERE id = ?`,
+						fmt.Sprintf("202%d-01-01T00:00:00Z", i), id); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			server, _ := fakeLLM(t, func(string) string { return `{` })
+			report, err := Run(context.Background(), s, Options{BaseURL: server.URL + "/v1",
+				Model: "test-model", Ops: []string{op}})
+			if err != nil || report.Errors != 1 || len(report.ErrorDetails) != 1 ||
+				report.ErrorDetails[0].MemoryID == 0 || report.ErrorDetails[0].Op != op ||
+				report.ErrorDetails[0].Message == "" {
+				t.Fatalf("report=%+v err=%v", report, err)
+			}
+		})
+	}
+}
+
 func TestMalformedJSONRepair(t *testing.T) {
 	s := testStore(t)
 	addMemory(t, s, store.AddMemoryParams{Title: "Storage", Body: "Keep SQL in the repository."})

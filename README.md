@@ -77,11 +77,12 @@ supplies the model name. Without `--project` all projects are eligible.
 `--limit` caps memories per operation and `--concurrency` defaults to two.
 Cues are search-only and are omitted from memory, file-context, pack and
 search HTTP responses; long memories can produce derived facts that should be
-reviewed against their sources. Supersession proposals create relations; add
-`--apply-supersession` to update the replaced memories.
-Failures are counted in the report and retried on the next run; the latest
-failure details are stored in SQLite's `memory_jobs.last_error`. The CLI exits
-nonzero if any operation failed.
+reviewed against their sources. Context identifies these facts by source ID
+and excludes them when their source is inactive. Supersession proposals create
+relations; add `--apply-supersession` to update the replaced memories.
+Failures are counted in the report and retried on the next run; the report
+includes up to 20 redacted failure details, and the latest details are stored
+in SQLite's `memory_jobs.last_error`. The CLI exits nonzero on failure.
 
 ## What the evidence supports
 
