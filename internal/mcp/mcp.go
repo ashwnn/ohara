@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -165,6 +166,8 @@ var toolRoles = map[string]auth.Role{
 	"mem_mark_consolidated":      auth.RoleRead,
 	"mem_file_history":           auth.RoleRead,
 	"mem_file_context":           auth.RoleRead,
+	"mem_conflicts":              auth.RoleRead,
+	"mem_audit_verify":           auth.RoleRead,
 
 	// Mutating (write) tools
 	"mem_save":             auth.RoleWrite,
@@ -177,6 +180,8 @@ var toolRoles = map[string]auth.Role{
 	"mem_mark_used":        auth.RoleWrite,
 	"mem_append_outcome":   auth.RoleWrite,
 	"mem_resolve_conflict": auth.RoleWrite,
+	"mem_revoke":           auth.RoleWrite,
+	"mem_verify":           auth.RoleWrite,
 	"mem_forget":           auth.RoleWrite,
 	"mem_link":             auth.RoleWrite,
 	"mem_unlink":           auth.RoleWrite,
@@ -261,6 +266,10 @@ var ProfileAgent = map[string]bool{
 	"mem_mark_used":              true, // record memory item usage — increments access_count
 	"mem_append_outcome":         true, // append outcome record to memory item
 	"mem_resolve_conflict":       true, // resolve detected memory conflicts
+	"mem_revoke":                 true,
+	"mem_verify":                 true,
+	"mem_conflicts":              true,
+	"mem_audit_verify":           true,
 	"mem_forget":                 true, // archive a memory with a documented reason
 	"mem_link":                   true, // create typed relation between memories
 	"mem_unlink":                 true, // remove a relation
@@ -381,6 +390,7 @@ DEFERRED TOOLS (use ToolSearch when needed):
   mem_update, mem_suggest_topic_key, mem_session_start, mem_session_end,
   mem_stats, mem_delete, mem_timeline, mem_capture_passive, mem_merge_projects,
   mem_list_domains, mem_mark_used, mem_append_outcome, mem_resolve_conflict,
+  mem_revoke, mem_verify, mem_conflicts, mem_audit_verify,
   mem_forget, mem_link, mem_unlink, mem_related, mem_consolidate_candidates,
   mem_mark_consolidated, mem_search_rerank, mem_feedback, mem_graph_context,
   mem_extract_entities, mem_file_history, mem_file_context,
@@ -510,6 +520,7 @@ func registerTools(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowli
 				mcp.WithNumber("min_confidence",
 					mcp.Description("Optional confidence threshold; abstains when top score is below this value"),
 				),
+				mcp.WithString("min_trust_level", mcp.Enum("untrusted", "tool", "agent", "user", "system")),
 			),
 			wrapToolHandler("mem_search", requireMCPProjectScope("project")(handleSearch(s, cfg, activity))),
 		)
@@ -639,6 +650,7 @@ Examples:
 				mcp.WithString("idempotency_key",
 					mcp.Description("Optional idempotency key to prevent duplicate writes on retries"),
 				),
+				mcp.WithString("source_type", mcp.Description("Source provenance; external, import, tool, dream and consolidation have trust ceilings")),
 				mcp.WithBoolean("force",
 					mcp.Description("Bypass governance checks (e.g. missing evidence for decision/procedure)"),
 				),
@@ -823,6 +835,8 @@ Examples:
 				mcp.WithString("asof",
 					mcp.Description("Optional as-of timestamp filter (RFC3339)"),
 				),
+				mcp.WithBoolean("include_untrusted", mcp.Description("Include quarantined memories where permitted")),
+				mcp.WithBoolean("exclude_global", mcp.Description("Restrict context to non-global memories in this project")),
 			),
 			wrapToolHandler("mem_pack", requireMCPProjectScope("project_id")(handlePack(s))),
 		)
@@ -1218,7 +1232,7 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 	if shouldRegister("mem_resolve_conflict", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_resolve_conflict",
-				mcp.WithDescription("Resolve a detected memory conflict via merge, link, or suppress action."),
+				mcp.WithDescription("Atomically resolve a recorded conflict. Older clients may supply the two memory IDs instead."),
 				mcp.WithDeferLoading(true),
 				mcp.WithTitleAnnotation("Resolve Conflict"),
 				mcp.WithReadOnlyHintAnnotation(false),
@@ -1226,16 +1240,19 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 				mcp.WithIdempotentHintAnnotation(true),
 				mcp.WithOpenWorldHintAnnotation(false),
 				mcp.WithNumber("obs_id_a",
-					mcp.Required(),
 					mcp.Description("First memory ID in the conflict pair"),
 				),
 				mcp.WithNumber("obs_id_b",
-					mcp.Required(),
 					mcp.Description("Second memory ID in the conflict pair"),
 				),
+				mcp.WithNumber("conflict_id", mcp.Description("Recorded conflict ID from mem_conflicts")),
+				mcp.WithNumber("winning_memory_id", mcp.Description("Required for supersede or invalidate by conflict ID")),
+				mcp.WithString("merged_body", mcp.Description("Merged memory body")),
+				mcp.WithString("reason"),
+				mcp.WithString("actor"),
 				mcp.WithString("action",
 					mcp.Required(),
-					mcp.Description("Resolution action: 'add' (both memories coexist), 'merge' (create new memory, supersede both), 'invalidate' (expire older), 'relate' (add relation via relation_type), or 'suppress' (record suppression)"),
+					mcp.Description("Resolution: supersede, invalidate, merge, coexist, suppress, or keep_both; legacy memory pairs also accept add and relate"),
 				),
 				mcp.WithString("merged_content",
 					mcp.Description("Required for 'merge' action: the content of the merged memory"),
@@ -1244,9 +1261,11 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 					mcp.Description("Required for 'relate' action: type of relation (e.g., 'supersedes', 'contradicts', 'refines')"),
 				),
 			),
-			wrapToolHandler("mem_resolve_conflict", requireMCPMultiMemoryScope(s, "obs_id_a", "obs_id_b")(handleResolveConflict(s))),
+			wrapToolHandler("mem_resolve_conflict", handleResolveConflict(s)),
 		)
 	}
+
+	registerTrustTools(srv, s, allowlist)
 
 	if shouldRegister("mem_forget", allowlist) {
 		srv.AddTool(
@@ -1471,14 +1490,16 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 	if shouldRegister("mem_lineage", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_lineage",
-				mcp.WithDescription("Trace the evolution of a topic_key through its supersedes chain. Returns all memories in the lineage ordered by update time."),
+				mcp.WithDescription("Trace derivation edges by memory ID, or trace supersession by legacy topic_key."),
 				mcp.WithDeferLoading(true),
 				mcp.WithTitleAnnotation("Topic Lineage"),
 				mcp.WithReadOnlyHintAnnotation(true),
 				mcp.WithDestructiveHintAnnotation(false),
 				mcp.WithIdempotentHintAnnotation(true),
 				mcp.WithOpenWorldHintAnnotation(false),
-				mcp.WithString("topic_key", mcp.Required(), mcp.Description("Topic key to trace lineage for")),
+				mcp.WithNumber("id", mcp.Description("Memory ID to trace")),
+				mcp.WithString("project", mcp.Description("Optional project boundary")),
+				mcp.WithString("topic_key", mcp.Description("Legacy supersession topic lookup")),
 			),
 			wrapToolHandler("mem_lineage", handleLineage(s)),
 		)
@@ -1625,6 +1646,11 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		writtenBy, _ := req.GetArguments()["written_by"].(string)
 		limit := intArg(req, "limit", 10)
 		minConfidence := floatArg(req, "min_confidence", 0.0)
+		minTrust, _ := req.GetArguments()["min_trust_level"].(string)
+		minTrust = strings.ToLower(strings.TrimSpace(minTrust))
+		if minTrust != "" && minTrust != "untrusted" && store.TrustRank(minTrust) == 0 {
+			return mcp.NewToolResultError("invalid min_trust_level"), nil
+		}
 
 		// Apply default project when LLM sends empty
 		if project == "" {
@@ -1632,11 +1658,14 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		}
 		// Normalize project name
 		project, _ = store.NormalizeProject(project)
+		if err := auth.RequireProject(auth.ClaimsFromContext(ctx), project); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		sessionID := defaultSessionID(project)
 		activity.RecordToolCall(sessionID)
 
-		memItems, err := s.SearchMemories(query, project, scope, typ, domain, store.MemoryStatusActive, limit, writtenBy)
+		memItems, err := s.SearchMemories(query, project, scope, typ, domain, store.MemoryStatusActive, limit, writtenBy, store.SearchOptions{MinTrustLevel: minTrust})
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", err)), nil
 		}
@@ -1677,7 +1706,9 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		for _, m := range memItems {
 			if m.SupersededBy != nil && *m.SupersededBy != 0 {
 				supMem, _ := s.GetMemory(*m.SupersededBy)
-				if supMem != nil && supMem.Status == store.MemoryStatusActive {
+				if supMem != nil && supMem.Status == store.MemoryStatusActive &&
+					auth.RequireProject(auth.ClaimsFromContext(ctx), supMem.ProjectID) == nil &&
+					(!isLowTrustCtx(ctx) || store.VisibleTrustLevelsForLowTrust[supMem.TrustLevel]) {
 					detectedConflicts = append(detectedConflicts, conflictEntry{
 						SupersededID:     m.ID,
 						SupersededTitle:  m.Title,
@@ -1815,6 +1846,7 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		domain, _ := req.GetArguments()["domain"].(string)
 		classification, _ := req.GetArguments()["classification"].(string)
 		writtenBy, _ := req.GetArguments()["written_by"].(string)
+		sourceType, _ := req.GetArguments()["source_type"].(string)
 		expiresAt, _ := req.GetArguments()["expires_at"].(string)
 		trigger, _ := req.GetArguments()["trigger"].(string)
 		evidence, _ := req.GetArguments()["evidence"].(string)
@@ -1830,6 +1862,9 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		// Normalize project name and capture warning
 		normalized, normWarning := store.NormalizeProject(project)
 		project = normalized
+		if err := auth.RequireProject(auth.ClaimsFromContext(ctx), project); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 
 		// Normalize kind to a valid memory kind before storage
 		typ = normalizeKindForSave(typ)
@@ -1896,6 +1931,7 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 			Title:            title,
 			Body:             content,
 			Source:           "mcp",
+			SourceType:       sourceType,
 			ActorID:          "agent",
 			SessionID:        sessionID,
 			Domain:           domain,
@@ -1920,8 +1956,15 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 
 		// Auto-create contradicts relation when conflict was detected
 		if conflict != nil && memID > 0 {
-			if conflict.ExistingMemory != nil && conflict.ExistingMemory.ID > 0 {
+			if conflict.ExistingMemory != nil && conflict.ExistingMemory.ID > 0 && conflict.ExistingMemory.ID != memID {
 				_ = s.AddRelation(memID, conflict.ExistingMemory.ID, "contradicts")
+			}
+		}
+		if project != "" {
+			if conflicts, err := s.DetectAndRecordConflicts(project, memID); err != nil {
+				msg += "\nCould not record conflicts: " + err.Error()
+			} else if len(conflicts) > 0 {
+				msg += fmt.Sprintf("\n%d open conflict(s); use mem_conflicts to review.", len(conflicts))
 			}
 		}
 		if topicKey == "" && suggestedTopicKey != "" {
@@ -2202,13 +2245,15 @@ func handlePack(s *store.Store) server.ToolHandlerFunc {
 		budgetTokens := intArg(req, "budget_tokens", 400)
 
 		result, err := s.BuildPack(store.PackParams{
-			ProjectID:    projectID,
-			SessionID:    sessionID,
-			BudgetTokens: budgetTokens,
-			Domain:       domain,
-			Asof:         asof,
-			Task:         task,
-			LowTrust:     isLowTrustCtx(ctx),
+			ProjectID:        projectID,
+			SessionID:        sessionID,
+			BudgetTokens:     budgetTokens,
+			Domain:           domain,
+			Asof:             asof,
+			Task:             task,
+			LowTrust:         isLowTrustCtx(ctx),
+			IncludeUntrusted: boolArg(req, "include_untrusted", false),
+			ExcludeGlobal:    boolArg(req, "exclude_global", false) || len(auth.ProjectAllowlist(ctx)) > 0,
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to build pack: " + err.Error()), nil
@@ -2720,119 +2765,6 @@ func handleAppendOutcome(s *store.Store) server.ToolHandlerFunc {
 }
 
 // handleResolveConflict handles memory conflicts via add, merge, invalidate, relate, or suppress actions.
-func handleResolveConflict(s *store.Store) server.ToolHandlerFunc {
-	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		idA := int64(intArg(req, "obs_id_a", 0))
-		idB := int64(intArg(req, "obs_id_b", 0))
-		action, _ := req.GetArguments()["action"].(string)
-		mergedContent, _ := req.GetArguments()["merged_content"].(string)
-		relationType, _ := req.GetArguments()["relation_type"].(string)
-
-		if idA == 0 || idB == 0 {
-			return mcp.NewToolResultError("obs_id_a and obs_id_b are required"), nil
-		}
-		if action != "add" && action != "merge" && action != "invalidate" && action != "relate" && action != "suppress" {
-			return mcp.NewToolResultError("action must be 'add', 'merge', 'invalidate', 'relate', or 'suppress'"), nil
-		}
-
-		mcpAudit(ctx, s, fmt.Sprintf("conflict-%d-%d", idA, idB), "update", "")
-		switch action {
-		case "merge":
-			if mergedContent == "" {
-				return mcp.NewToolResultError("merged_content is required for merge action"), nil
-			}
-			// Fetch both memories to build merged title
-			memA, err := s.GetMemory(idA)
-			if err != nil {
-				return mcp.NewToolResultError("Failed to fetch memory A: " + err.Error()), nil
-			}
-			memB, err := s.GetMemory(idB)
-			if err != nil {
-				return mcp.NewToolResultError("Failed to fetch memory B: " + err.Error()), nil
-			}
-			mergedTitle := memA.Title + " + " + memB.Title
-			newID, err := s.AddMemory(store.AddMemoryParams{
-				ProjectID:  memA.ProjectID,
-				Kind:       memA.Kind,
-				Title:      util.Truncate(mergedTitle, 200),
-				Body:       mergedContent,
-				Source:     "conflict-resolution",
-				ActorID:    "agent",
-				SessionID:  memA.SessionID,
-				TrustLevel: "system",
-			})
-			if err != nil {
-				return mcp.NewToolResultError("Failed to create merged memory: " + err.Error()), nil
-			}
-			// Supersede both source memories
-			s.UpdateMemory(idA, store.UpdateMemoryParams{
-				Status:       &[]string{store.MemoryStatusSuperseded}[0],
-				SupersededBy: &newID,
-				ActorID:      "agent",
-			})
-			s.UpdateMemory(idB, store.UpdateMemoryParams{
-				Status:       &[]string{store.MemoryStatusSuperseded}[0],
-				SupersededBy: &newID,
-				ActorID:      "agent",
-			})
-			return mcp.NewToolResultText(fmt.Sprintf("Merged memories %d and %d into new memory %d", idA, idB, newID)), nil
-
-		case "add":
-			// No structural change: both memories coexist
-			return mcp.NewToolResultText(fmt.Sprintf("Conflict marked as false positive (memories %d and %d both coexist — no action taken)", idA, idB)), nil
-
-		case "invalidate":
-			// Fetch both memories and mark the older one as expired
-			memA, err := s.GetMemory(idA)
-			if err != nil {
-				return mcp.NewToolResultError("Failed to fetch memory A: " + err.Error()), nil
-			}
-			memB, err := s.GetMemory(idB)
-			if err != nil {
-				return mcp.NewToolResultError("Failed to fetch memory B: " + err.Error()), nil
-			}
-			expiredStatus := "expired"
-			if memA.CreatedAt < memB.CreatedAt {
-				// memA is older, expire it
-				s.UpdateMemory(idA, store.UpdateMemoryParams{Status: &expiredStatus, ActorID: "agent"})
-				return mcp.NewToolResultText(fmt.Sprintf("Invalidated older memory %d (created: %s); kept newer memory %d (created: %s)", idA, memA.CreatedAt, idB, memB.CreatedAt)), nil
-			} else {
-				// memB is older or same, expire it
-				s.UpdateMemory(idB, store.UpdateMemoryParams{Status: &expiredStatus, ActorID: "agent"})
-				return mcp.NewToolResultText(fmt.Sprintf("Invalidated older memory %d (created: %s); kept newer memory %d (created: %s)", idB, memB.CreatedAt, idA, memA.CreatedAt)), nil
-			}
-
-		case "relate":
-			// Add relation between the two memories using relation_type
-			if relationType == "" {
-				return mcp.NewToolResultError("relation_type is required for 'relate' action"), nil
-			}
-			relA, _ := json.Marshal(map[string]interface{}{"relation_type": relationType, "related_id": idB})
-			relB, _ := json.Marshal(map[string]interface{}{"relation_type": relationType, "related_id": idA})
-			relAPtr := string(relA)
-			relBPtr := string(relB)
-			s.UpdateMemory(idA, store.UpdateMemoryParams{RelatedJSON: &relAPtr, ActorID: "agent"})
-			s.UpdateMemory(idB, store.UpdateMemoryParams{RelatedJSON: &relBPtr, ActorID: "agent"})
-			return mcp.NewToolResultText(fmt.Sprintf("Related memories %d and %d with relation '%s'", idA, idB, relationType)), nil
-
-		case "link":
-			// Add each memory ID to the other's related_json
-			relA, _ := json.Marshal(map[string][]int64{"relates_to": {idB}})
-			relB, _ := json.Marshal(map[string][]int64{"relates_to": {idA}})
-			relAPtr := string(relA)
-			relBPtr := string(relB)
-			s.UpdateMemory(idA, store.UpdateMemoryParams{RelatedJSON: &relAPtr, ActorID: "agent"})
-			s.UpdateMemory(idB, store.UpdateMemoryParams{RelatedJSON: &relBPtr, ActorID: "agent"})
-			return mcp.NewToolResultText(fmt.Sprintf("Linked memories %d and %d", idA, idB)), nil
-
-		case "suppress":
-			// No-op: suppress is recorded as a note but no structural change
-			return mcp.NewToolResultText(fmt.Sprintf("Suppressed conflict between memories %d and %d (noted)", idA, idB)), nil
-		}
-
-		return mcp.NewToolResultText("Conflict resolved"), nil
-	}
-}
 
 // handleForget archives a memory with a documented reason.
 func handleForget(s *store.Store) server.ToolHandlerFunc {
@@ -3126,16 +3058,30 @@ func handleTemporalState(s *store.Store) server.ToolHandlerFunc {
 func handleLineage(s *store.Store) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		topicKey, _ := req.GetArguments()["topic_key"].(string)
-
-		if strings.TrimSpace(topicKey) == "" {
-			return mcp.NewToolResultError("topic_key is required"), nil
+		project, _ := req.GetArguments()["project"].(string)
+		project, _ = store.NormalizeProject(project)
+		if id := trustID(req, "id"); id > 0 {
+			return memoryLineageResult(ctx, s, id, project)
+		}
+		if project != "" {
+			if err := auth.RequireProject(auth.ClaimsFromContext(ctx), project); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 		}
 
-		items, err := s.GetLineage(topicKey)
+		if strings.TrimSpace(topicKey) == "" {
+			return mcp.NewToolResultError("id or topic_key is required"), nil
+		}
+
+		items, err := s.GetTopicLineage(topicKey)
 		if err != nil {
 			return mcp.NewToolResultError("Lineage query failed: " + err.Error()), nil
 		}
 		items = store.FilterByTrustLevel(items, isLowTrustCtx(ctx))
+		items = slices.DeleteFunc(items, func(item store.MemoryItem) bool {
+			return (project != "" && item.ProjectID != project) ||
+				auth.RequireProject(auth.ClaimsFromContext(ctx), item.ProjectID) != nil
+		})
 
 		if len(items) == 0 {
 			return mcp.NewToolResultText(fmt.Sprintf("No lineage found for topic_key %q.", topicKey)), nil

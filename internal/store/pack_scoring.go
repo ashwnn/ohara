@@ -41,11 +41,39 @@ func (c scoredPackCandidate) Explain(included bool, reason string) PackExplainEn
 
 func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 	merged := map[int64]MemoryItem{}
+	hasTask := strings.TrimSpace(p.Task) != ""
+	if !hasTask || p.Explain {
+		if err := s.collectGeneralPackCandidates(p, merged); err != nil {
+			return nil, err
+		}
+	}
 
+	if hasTask {
+		if err := s.collectTaskPackCandidates(p, merged); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]MemoryItem, 0, len(merged))
+	for _, item := range merged {
+		out = append(out, item)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	return out, nil
+}
+
+func (s *Store) collectGeneralPackCandidates(p *PackParams, merged map[int64]MemoryItem) error {
 	scopes := []struct {
 		scope string
 		limit int
-	}{{MemoryScopeGlobal, packGlobalCandidateLimit}}
+	}{}
+	if !p.ExcludeGlobal {
+		scopes = append(scopes, struct {
+			scope string
+			limit int
+		}{MemoryScopeGlobal, packGlobalCandidateLimit})
+	}
 	if p.ProjectID != "" {
 		scopes = append(scopes, struct {
 			scope string
@@ -81,7 +109,7 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 		for _, pass := range passes {
 			items, err := s.queryPackCandidates(*p, scope.scope, "", pass.filter, pass.args, pass.limit)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, item := range filterPackItems(items, "", p.Asof) {
 				merged[item.ID] = item
@@ -92,67 +120,67 @@ func (s *Store) collectPackCandidates(p *PackParams) ([]MemoryItem, error) {
 	if p.SessionID != "" {
 		sessionItems, err := s.queryPackCandidates(*p, "", p.SessionID, "", nil, packSessionCandidateLimit)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, item := range filterPackItems(sessionItems, p.Domain, p.Asof) {
 			merged[item.ID] = item
 		}
 	}
 
-	if strings.TrimSpace(p.Task) != "" {
-		var matches []MemoryItem
-		if p.ProjectID != "" {
-			items, err := s.searchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false)
-			if err != nil {
-				return nil, fmt.Errorf("search project task: %w", err)
-			}
-			projectID, _ := NormalizeProject(p.ProjectID)
-			for _, item := range items {
-				if item.ProjectID == projectID && taskCandidateEligible(item, *p) {
-					matches = append(matches, item)
-				}
+	return nil
+}
+
+func (s *Store) collectTaskPackCandidates(p *PackParams, merged map[int64]MemoryItem) error {
+	var matches []MemoryItem
+	options := SearchOptions{excludeGlobal: p.ExcludeGlobal}
+	if !p.IncludeUntrusted {
+		options.MinTrustLevel = "tool"
+	}
+	if p.ProjectID != "" {
+		items, err := s.searchMemories(p.Task, p.ProjectID, "", "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false, options)
+		if err != nil {
+			return fmt.Errorf("search project task: %w", err)
+		}
+		projectID, _ := NormalizeProject(p.ProjectID)
+		for _, item := range items {
+			if item.ProjectID == projectID && taskCandidateEligible(item, *p) {
+				matches = append(matches, item)
 			}
 		}
-		items, err := s.searchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false)
+	}
+	if !p.ExcludeGlobal {
+		items, err := s.searchMemories(p.Task, "", MemoryScopeGlobal, "", p.Domain, MemoryStatusActive, 40, "", firstNonEmpty(p.Asof, "now"), false, options)
 		if err != nil {
-			return nil, fmt.Errorf("search global task: %w", err)
+			return fmt.Errorf("search global task: %w", err)
 		}
 		for _, item := range items {
 			if item.Scope == MemoryScopeGlobal && taskCandidateEligible(item, *p) {
 				matches = append(matches, item)
 			}
 		}
-		activeIDs, err := s.activeTaskCandidateIDs(matches, firstNonEmpty(p.Asof, "now"))
-		if err != nil {
-			return nil, fmt.Errorf("filter task candidates: %w", err)
-		}
-		sort.SliceStable(matches, func(i, j int) bool {
-			if matches[i].RelevanceScore == matches[j].RelevanceScore {
-				return matches[i].ID < matches[j].ID
-			}
-			return matches[i].RelevanceScore > matches[j].RelevanceScore
-		})
-		p.taskRanks = make(map[int64]int, len(matches))
-		for _, item := range matches {
-			if !activeIDs[item.ID] {
-				continue
-			}
-			if _, ok := p.taskRanks[item.ID]; ok {
-				continue
-			}
-			p.taskRanks[item.ID] = len(p.taskRanks)
-			merged[item.ID] = item
-		}
 	}
-
-	out := make([]MemoryItem, 0, len(merged))
-	for _, item := range merged {
-		out = append(out, item)
+	activeIDs, err := s.activeTaskCandidateIDs(matches, firstNonEmpty(p.Asof, "now"))
+	if err != nil {
+		return fmt.Errorf("filter task candidates: %w", err)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].UpdatedAt > out[j].UpdatedAt
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].RelevanceScore == matches[j].RelevanceScore {
+			return matches[i].ID < matches[j].ID
+		}
+		return matches[i].RelevanceScore > matches[j].RelevanceScore
 	})
-	return out, nil
+	p.taskRanks = make(map[int64]int, len(matches))
+	for _, item := range matches {
+		if !activeIDs[item.ID] {
+			continue
+		}
+		if _, ok := p.taskRanks[item.ID]; ok {
+			continue
+		}
+		p.taskRanks[item.ID] = len(p.taskRanks)
+		merged[item.ID] = item
+	}
+	return nil
 }
 
 func restrictTaskRanks(items []MemoryItem, p PackParams) {
@@ -208,7 +236,7 @@ func (s *Store) activeTaskCandidateIDs(items []MemoryItem, asof string) (map[int
 	for _, item := range items {
 		args = append(args, item.ID)
 	}
-	query := `SELECT id FROM memory_items WHERE status = 'active' AND (superseded_by IS NULL OR superseded_by = 0) AND ` +
+	query := `SELECT id FROM memory_items WHERE status = 'active' AND revoked_at = '' AND (superseded_by IS NULL OR superseded_by = 0) AND ` +
 		notExpiredSQL("") + " AND " + derivedSourceEligibleSQL("") + ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(items)), ",") + `)`
 	rows, err := s.queryItHook(s.db, query, args...)
 	if err != nil {
@@ -231,12 +259,19 @@ func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by, trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?
 		  AND ` + notExpiredSQL("") + " AND " + unreplacedSQL("") + " AND " + validAtSQL("") + " AND " + derivedSourceEligibleSQL("")
 	asof := firstNonEmpty(p.Asof, "now")
 	args := []any{MemoryStatusActive, asof, asof, asof, asof}
+	if !p.IncludeUntrusted {
+		query += " AND " + trustRankSQL("trust_level") + " > 0"
+	}
+	if p.ExcludeGlobal {
+		query += " AND scope <> 'global'"
+	}
 	if scope != "" {
 		query += ` AND scope = ?`
 		args = append(args, scope)
@@ -245,7 +280,7 @@ func (s *Store) queryPackCandidates(p PackParams, scope, sessionID, extra string
 		query += ` AND session_id = ?`
 		args = append(args, sessionID)
 	}
-	if p.ProjectID != "" && (scope == MemoryScopeProject || sessionID != "") {
+	if p.ExcludeGlobal || (p.ProjectID != "" && (scope == MemoryScopeProject || sessionID != "")) {
 		projectID, _ := NormalizeProject(p.ProjectID)
 		query += ` AND project_id = ?`
 		args = append(args, projectID)

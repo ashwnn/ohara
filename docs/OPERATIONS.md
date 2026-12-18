@@ -29,6 +29,43 @@ Retention config in `~/.local/share/ohara/config.json`:
 { "snapshot_dir": "~/.local/share/ohara/snapshots", "retain_snapshots": 7 }
 ```
 
+## Verification, revocation, conflicts, and audit
+
+```bash
+ohara verify 42 --reason "confirmed against current repository state"
+ohara revoke 42 --reason "source withdrawn"          # includes descendants by default
+ohara revoke 42 --reason "withdraw this row only" --cascade=false
+ohara conflicts --project ohara --status open
+ohara audit verify
+ohara audit log --limit 20
+```
+
+Verification records who checked a memory and when; it does not restore an
+expired or revoked memory. Audit verification exits non-zero if it detects
+tampering. Pre-chain entries are counted separately and cannot be verified.
+
+| HTTP endpoint | Body or query options |
+| --- | --- |
+| `POST /api/memories/{id}/revoke` | JSON: `reason`, optional `cascade` (default true) and `actor` |
+| `POST /api/memories/{id}/verify` | Optional JSON: `reason`, `actor` |
+| `GET /api/memories/{id}/lineage` | Optional `project` |
+| `GET /api/conflicts` | Optional `project`, `status` (open or resolved), `limit` |
+| `POST /api/conflicts/{id}/resolve` | JSON: `action`; `winning_memory_id` for supersede/invalidate, `merged_body` for merge; optional `reason` and `actor` |
+| `GET /api/audit/verify` | Returns audit-chain status |
+| `GET /api/audit` | Recent entries; filters: `obs_id`, `action`, `actor_id`, `session_id`, `after_seq`, `limit` |
+
+The MCP equivalents are `mem_revoke`, `mem_verify`, `mem_lineage`,
+`mem_conflicts`, `mem_resolve_conflict`, and `mem_audit_verify` (set
+`include_recent` or `limit` for recent entries). `mem_save` accepts
+`source_type`, `mem_search` accepts `min_trust_level`, and `mem_pack`
+accepts `include_untrusted` and `exclude_global`.
+
+Authenticated mutations record the authenticated subject, not a supplied actor
+label. Project-scoped callers can only access their assigned projects; a
+cascade crossing that boundary is rejected atomically. Audit verification is
+global, so it requires access to all projects; raw entries additionally require
+trusted access.
+
 ## Lifecycle (Forgetting/Decay)
 
 The maintenance lifecycle automatically decays old, unaccessed memories and archives stale candidates:

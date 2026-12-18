@@ -288,7 +288,7 @@ func TestDreamFactIneligibleInOtherContexts(t *testing.T) {
 			"temporal": func() ([]MemoryItem, error) {
 				return s.GetTemporalState("repository", time.Now().UTC().Format(time.RFC3339Nano), "ledger")
 			},
-			"lineage":    func() ([]MemoryItem, error) { return s.GetLineage("Storage source") },
+			"lineage":    func() ([]MemoryItem, error) { return s.GetTopicLineage("Storage source") },
 			"superseded": func() ([]MemoryItem, error) { return s.GetSupersededBy(sourceID) },
 		}
 		for name, query := range lists {
@@ -572,7 +572,7 @@ func TestRecordDreamRun(t *testing.T) {
 
 func TestDreamFactIndexUpgrade(t *testing.T) {
 	s := dreamTestStore(t)
-	if _, err := s.db.Exec(`DROP INDEX idx_dream_fact_key; DELETE FROM schema_version WHERE version = 34`); err != nil {
+	if _, err := s.db.Exec(`DROP INDEX idx_dream_fact_key; DELETE FROM schema_version WHERE version >= 34`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.migrate(); err != nil {

@@ -124,7 +124,7 @@ func buildEnvelopeDefaults(p *AddMemoryParams) MemoryEnvelope {
 	env.Evidence.GitCommit = id.GitCommit
 	env.Evidence.Worktree = firstNonEmpty(os.Getenv("OHARA_WORKTREE"), id.Worktree)
 
-	env.Lifecycle.Status = MemoryStatusActive
+	env.Lifecycle.Status = firstNonEmpty(p.initialStatus, MemoryStatusActive)
 	env.Lifecycle.ExpiresAt = p.ExpiresAt
 	return env
 }
@@ -191,7 +191,7 @@ func applyEnvelopeDefaults(p *AddMemoryParams) (MemoryEnvelope, error) {
 		return MemoryEnvelope{}, err
 	}
 	data, _ := json.Marshal(env)
-	p.EvidenceJSON = string(data)
+	p.EvidenceJSON = mergeEvidenceJSON(data, p.EvidenceJSON)
 	if p.TrustLevel == "" {
 		switch {
 		case env.Trust.Level == "low":
@@ -204,6 +204,26 @@ func applyEnvelopeDefaults(p *AddMemoryParams) (MemoryEnvelope, error) {
 	}
 	p.WrittenBy = env.Source.WrittenBy
 	return env, nil
+}
+
+func mergeEvidenceJSON(defaults []byte, provided string) string {
+	var evidence map[string]json.RawMessage
+	if json.Unmarshal([]byte(provided), &evidence) != nil || len(evidence) == 0 {
+		return string(defaults)
+	}
+	envelope := make(map[string]json.RawMessage)
+	_ = json.Unmarshal(defaults, &envelope)
+	if envelope == nil {
+		envelope = make(map[string]json.RawMessage)
+	}
+	for key, value := range evidence {
+		if key == "evidence" {
+			value = json.RawMessage(mergeEvidenceJSON(envelope[key], string(value)))
+		}
+		envelope[key] = value
+	}
+	merged, _ := json.Marshal(envelope)
+	return string(merged)
 }
 
 func firstNonEmpty(values ...string) string {

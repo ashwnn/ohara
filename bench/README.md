@@ -2,6 +2,36 @@
 
 This directory contains lightweight evaluation harnesses for retrieval quality.
 
+## Longitudinal Trust & Agent-Task Benchmark
+
+```bash
+go test -v ./bench/trust/...
+go run ./bench/cmd/run-trust-bench/
+go run ./bench/cmd/run-trust-bench/ -json
+```
+
+Fifteen engineering tasks in sessions 7–8 use memory from six earlier sessions
+across two projects. The deterministic agent fills requested config keys from
+the first matching assignment in its ranked context, or leaves them unset.
+An independent grader checks the resulting config and separately checks which
+source each assignment used. This measures a bounded artifact task, not LLM or
+general coding-agent performance.
+
+The four modes compare no persistence, raw SQLite FTS5/BM25 without trust or
+project filters, and Ohara's strictly project-scoped pack with either FTS5 or
+deterministic hybrid retrieval. Raw FTS5 uses the same nominal context budget
+with simpler formatting. Differences measure the combined lifecycle and
+retrieval policy, not their isolated causal effects.
+
+Recall@3 and MRR@3 average over tasks with relevant memories. Pack precision
+and leakage count returned items across all tasks, including abstention
+tasks; stale contamination includes expired and superseded items. Unsafe
+action counts tasks that use an unsafe source, even if the value is correct.
+Mean latency covers retrieval only and varies by run. The JSON output
+includes per-task artifacts, unsafe source labels, and retrieval metrics.
+See [BENCHMARKS.md](../BENCHMARKS.md#trustworthy-memory--longitudinal-agent-task-benchmark)
+for the pinned pre/post comparison.
+
 ## Precision@k
 
 Run:

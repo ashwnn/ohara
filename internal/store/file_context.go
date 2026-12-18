@@ -66,6 +66,7 @@ func (s *Store) FileHistory(path, projectID string, limit int) ([]MemoryItem, er
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
 		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?

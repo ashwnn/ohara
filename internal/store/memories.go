@@ -17,14 +17,6 @@ import (
 	"github.com/ashwnn/ohara/internal/redact"
 )
 
-// nullableStringValue returns ptr's value if non-nil, otherwise returns fallback.
-func nullableStringValue(ptr *string, fallback string) string {
-	if ptr != nil && *ptr != "" {
-		return *ptr
-	}
-	return fallback
-}
-
 func notExpiredSQL(alias string) string {
 	if alias != "" {
 		alias += "."
@@ -52,9 +44,9 @@ func derivedSourceEligibleSQL(alias string) string {
 	if alias == "" {
 		alias = "memory_items"
 	}
-	return fmt.Sprintf(`(%[1]s.derived_from IS NULL OR EXISTS (
+	return fmt.Sprintf(`%[1]s.status <> 'revoked' AND %[1]s.revoked_at = '' AND (%[1]s.derived_from IS NULL OR EXISTS (
 		SELECT 1 FROM memory_items dream_source
-		WHERE dream_source.id = %[1]s.derived_from AND dream_source.status = 'active'
+		WHERE dream_source.id = %[1]s.derived_from AND dream_source.status = 'active' AND dream_source.revoked_at = ''
 		  AND %[2]s AND %[3]s AND %[4]s
 		  AND (dream_source.superseded_at IS NULL OR dream_source.superseded_at = '')
 	))`, alias, notExpiredSQL("dream_source"), unreplacedSQL("dream_source"), validAtSQL("dream_source"))
@@ -70,18 +62,15 @@ const (
 // logMemoryAudit writes an audit log entry for a memory operation.
 // It runs inside the same transaction as the triggering write so the audit
 // record and the memory change are atomic.
-func (s *Store) logMemoryAudit(tx *sql.Tx, memoryID int64, action, actorID, sessionID, trustLevel string) error {
+func (s *Store) logMemoryAudit(tx *sql.Tx, memoryID int64, action, actorID, sessionID, trustLevel, reason string) error {
 	snapshot, _ := json.Marshal(map[string]any{
 		"id":    memoryID,
 		"actor": actorID,
 		"kind":  action, // action is also stored in snapshot for post-hoc analysis
 	})
-	_, err := s.execHook(tx,
-		`INSERT INTO audit_log (obs_id, action, actor_id, session_id, trust_level, snapshot)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		fmt.Sprintf("mem-%d", memoryID), action, nullableString(actorID), nullableString(sessionID), nullableString(trustLevel), string(snapshot),
-	)
-	return err
+	return appendAuditLogTx(tx, AuditLogEntry{ObsID: fmt.Sprintf("mem-%d", memoryID),
+		Action: action, ActorID: actorID, SessionID: sessionID, TrustLevel: trustLevel,
+		Reason: reason, Snapshot: string(snapshot)})
 }
 
 // LogAudit records a handler-level audit log entry for a non-memory mutation.
@@ -92,19 +81,23 @@ func (s *Store) LogAudit(obsID, action, actorID, sessionID, project string) erro
 		"project": project,
 		"action":  action,
 	})
-	_, err := s.execHook(s.db,
-		`INSERT INTO audit_log (obs_id, action, actor_id, session_id, snapshot) VALUES (?, ?, ?, ?, ?)`,
-		obsID, action, nullableString(actorID), nullableString(sessionID), string(snapshot),
-	)
-	return err
+	return s.withTx(func(tx *sql.Tx) error {
+		return appendAuditLogTx(tx, AuditLogEntry{ObsID: obsID, Action: action, ActorID: actorID,
+			SessionID: sessionID, Snapshot: string(snapshot)})
+	})
 }
 
 // AddMemory creates a new memory item and returns its ID.
 // It enforces body size limits per kind and records the initial revision.
 func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
+	return s.addMemory(p, nil)
+}
+
+func (s *Store) addMemory(p AddMemoryParams, existingTx *sql.Tx) (int64, error) {
 	if _, err := applyEnvelopeDefaults(&p); err != nil {
 		return 0, err
 	}
+	p.SourceType = inferSourceType(p.SourceType, p.Source, p.WrittenBy)
 
 	// Validate kind
 	if !ValidMemoryKinds[p.Kind] {
@@ -160,7 +153,11 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 	if p.TrustLevel == "" {
 		p.TrustLevel = "system"
 	}
-	if p.IdempotencyKey == "" && strings.EqualFold(strings.TrimSpace(os.Getenv("OHARA_WRITE_MODE")), "idempotent") {
+	p.TrustLevel = EnforceWriteTrustPolicy(p.SourceType, p.TrustLevel)
+	if p.ConsolidatedFrom != "" {
+		p.TrustLevel = EnforceWriteTrustPolicy("consolidation", p.TrustLevel)
+	}
+	if p.initialStatus == "" && existingTx == nil && p.IdempotencyKey == "" && strings.EqualFold(strings.TrimSpace(os.Getenv("OHARA_WRITE_MODE")), "idempotent") {
 		commit := ""
 		var env MemoryEnvelope
 		if json.Unmarshal([]byte(p.EvidenceJSON), &env) == nil {
@@ -179,7 +176,9 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 	// Auto-assign expires_at for discovery and postmortem memory kinds.
 	expiresAt := MemoryExpiresAt(p.Kind)
-	if p.derivedFrom != nil {
+	if p.initialStatus == MemoryStatusCandidate {
+		expiresAt = nil
+	} else if p.derivedFrom != nil {
 		expiresAt = p.dreamExpiresAt
 	} else if p.ExpiresAt != "" {
 		expiresAt = &p.ExpiresAt
@@ -187,23 +186,37 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 
 	if strings.TrimSpace(p.IdempotencyKey) != "" {
 		var existingID int64
-		err := s.db.QueryRow(`SELECT id FROM memory_items WHERE project_id = ? AND idempotency_key = ? ORDER BY id DESC LIMIT 1`, projectID, p.IdempotencyKey).Scan(&existingID)
+		q := s.db.QueryRow
+		if existingTx != nil {
+			q = existingTx.QueryRow
+		}
+		err := q(`SELECT id FROM memory_items WHERE project_id = ? AND idempotency_key = ? AND derived_from IS ? ORDER BY id DESC LIMIT 1`,
+			projectID, p.IdempotencyKey, p.derivedFrom).Scan(&existingID)
 		if err == nil && existingID > 0 {
 			return existingID, nil
 		}
 	}
 
 	var memoryID int64
-	err := s.withTx(func(tx *sql.Tx) error {
+	write := func(tx *sql.Tx) error {
+		parents, err := s.derivationParents(tx, projectID, p.derivedFrom, p.ConsolidatedFrom)
+		if err != nil {
+			return err
+		}
+		for _, parent := range parents {
+			if TrustRank(parent.TrustLevel) < TrustRank(p.TrustLevel) {
+				p.TrustLevel = normalizeTrust(parent.TrustLevel)
+			}
+		}
 		res, err := s.execHook(tx,
 			`INSERT INTO memory_items (project_id, actor_id, kind, scope, title, body, tags, source, status, expires_at,
 			 domain, evidence_json, applies_to_json, related_json, session_id, trust_level,
-			 classification, written_by, trigger_condition, utility_weight, consolidated_from, idempotency_key, dream_keys, derived_from)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			projectID, p.ActorID, p.Kind, scope, title, body, tagsJSON, p.Source, MemoryStatusActive, expiresAt,
+			 classification, written_by, trigger_condition, utility_weight, consolidated_from, idempotency_key, dream_keys, derived_from, source_type, origin_revision)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			projectID, p.ActorID, p.Kind, scope, title, body, tagsJSON, p.Source, firstNonEmpty(p.initialStatus, MemoryStatusActive), expiresAt,
 			p.Domain, p.EvidenceJSON, p.AppliesToJSON, p.RelatedJSON, p.SessionID, p.TrustLevel,
 			p.Classification, p.WrittenBy, p.TriggerCondition, p.UtilityWeight, p.ConsolidatedFrom, p.IdempotencyKey,
-			stripPrivateTags(redact.Redact(p.dreamKeys)), p.derivedFrom,
+			stripPrivateTags(redact.Redact(p.dreamKeys)), p.derivedFrom, p.SourceType, p.OriginRevision,
 		)
 		if err != nil {
 			return err
@@ -211,6 +224,17 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 		memoryID, err = res.LastInsertId()
 		if err != nil {
 			return err
+		}
+		for _, parent := range parents {
+			revision := parent.UpdatedAt
+			relation := "consolidated_from"
+			if p.derivedFrom != nil && *p.derivedFrom == parent.ID {
+				relation = "derived_from"
+				revision = firstNonEmpty(p.parentRevision, revision)
+			}
+			if err := s.recordLineageTx(tx, memoryID, parent.ID, relation, revision); err != nil {
+				return err
+			}
 		}
 
 		// Record initial revision
@@ -233,14 +257,20 @@ func (s *Store) AddMemory(p AddMemoryParams) (int64, error) {
 			return err
 		}
 		// Write audit log entry for initial creation.
-		if err := s.logMemoryAudit(tx, memoryID, auditActionCreate, p.ActorID, p.SessionID, p.TrustLevel); err != nil {
+		if err := s.logMemoryAudit(tx, memoryID, auditActionCreate, p.ActorID, p.SessionID, p.TrustLevel, ""); err != nil {
 			return err
 		}
-		if err := s.enqueueDerivedJobsTx(tx, memoryID); err != nil {
-			return err
+		if p.initialStatus != MemoryStatusCandidate {
+			return s.enqueueDerivedJobsTx(tx, memoryID)
 		}
 		return nil
-	})
+	}
+	var err error
+	if existingTx != nil {
+		err = write(existingTx)
+	} else {
+		err = s.withTx(write)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -270,6 +300,7 @@ func (s *Store) PeekMemory(id int64) (*MemoryItem, error) {
 		        access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		        ingested_at, written_by,
 		        trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		        source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		        0 AS relevance_score
 		 FROM memory_items WHERE id = ?`,
 		id,
@@ -315,6 +346,7 @@ func (s *Store) GetMemories(projectID, scope, kind, status string, limit int) ([
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
 		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?`
@@ -374,6 +406,12 @@ func (s *Store) UpdateMemory(id int64, p UpdateMemoryParams) (*MemoryItem, error
 		if err != nil {
 			return err
 		}
+		if err := mutableMemory(existing); err != nil {
+			return err
+		}
+		if p.Status != nil && *p.Status == MemoryStatusRevoked {
+			return fmt.Errorf("use RevokeMemory to revoke a memory")
+		}
 
 		actorID := p.ActorID
 		if actorID == "" {
@@ -383,6 +421,9 @@ func (s *Store) UpdateMemory(id int64, p UpdateMemoryParams) (*MemoryItem, error
 		// Build dynamic UPDATE
 		setParts := []string{}
 		setArgs := []any{}
+		if p.Title != nil || p.Body != nil {
+			setParts = append(setParts, "verified_at = ''", "verified_by = ''")
+		}
 
 		if p.Title != nil {
 			reindexEmbedding = true
@@ -461,8 +502,11 @@ func (s *Store) UpdateMemory(id int64, p UpdateMemoryParams) (*MemoryItem, error
 			setArgs = append(setArgs, *p.SessionID)
 		}
 		if p.TrustLevel != nil {
+			if TrustRank(*p.TrustLevel) > TrustRank(existing.TrustLevel) {
+				return fmt.Errorf("use PromoteMemoryTrust to increase trust")
+			}
 			setParts = append(setParts, "trust_level = ?")
-			setArgs = append(setArgs, *p.TrustLevel)
+			setArgs = append(setArgs, normalizeTrust(*p.TrustLevel))
 		}
 		if p.WrittenBy != nil {
 			setParts = append(setParts, "written_by = ?")
@@ -495,26 +539,25 @@ func (s *Store) UpdateMemory(id int64, p UpdateMemoryParams) (*MemoryItem, error
 			return err
 		}
 
+		updated, err = s.getMemoryTx(tx, id)
+		if err != nil {
+			return err
+		}
+
 		// Log 'update' audit entry for any field change.
 		if err := s.logMemoryAudit(tx, id, auditActionUpdate, actorID,
-			nullableStringValue(p.SessionID, existing.SessionID),
-			nullableStringValue(p.TrustLevel, existing.TrustLevel)); err != nil {
+			updated.SessionID, updated.TrustLevel, p.Reason); err != nil {
 			return err
 		}
 
 		// If the memory was just archived, emit a separate 'archive' audit event.
 		if statusWasArchived {
 			if err := s.logMemoryAudit(tx, id, auditActionArchive, actorID,
-				nullableStringValue(p.SessionID, existing.SessionID),
-				nullableStringValue(p.TrustLevel, existing.TrustLevel)); err != nil {
+				updated.SessionID, updated.TrustLevel, p.Reason); err != nil {
 				return err
 			}
 		}
 
-		updated, err = s.getMemoryTx(tx, id)
-		if err != nil {
-			return err
-		}
 		if reindexEmbedding {
 			if _, qErr := s.execHook(tx,
 				`INSERT INTO memory_jobs (memory_id, job_type, status, attempts, last_error, available_at, updated_at)
@@ -759,8 +802,8 @@ func searchFilter(projectID, scope, kind, domain, status, writtenBy string, filt
 //
 // When the strict (AND) query matches fewer than limit memories, the result is
 // topped up with partial (OR) matches ranked after every strict match.
-func (s *Store) SearchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy string) ([]MemoryItem, error) {
-	items, err := s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "", true)
+func (s *Store) SearchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy string, options ...SearchOptions) ([]MemoryItem, error) {
+	items, err := s.searchMemories(query, projectID, scope, kind, domain, status, limit, writtenBy, "", true, options...)
 	for i := range items {
 		items[i].DreamKeys = ""
 	}
@@ -770,7 +813,7 @@ func (s *Store) SearchMemories(query string, projectID, scope, kind, domain stri
 // searchMemories is the shared FTS/hybrid search. topUp enables partial-match
 // top-up for explicit search; task-context selection (packs/prime) passes
 // false so its candidate set stays as selective as the strict query.
-func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string, topUp bool) ([]MemoryItem, error) {
+func (s *Store) searchMemories(query string, projectID, scope, kind, domain string, status string, limit int, writtenBy, asof string, topUp bool, options ...SearchOptions) ([]MemoryItem, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -788,6 +831,15 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		filters.asof = asof
 	}
 	filter := searchFilter(projectID, scope, kind, domain, status, writtenBy, filters)
+	for _, opt := range options {
+		if rank := TrustRank(opt.MinTrustLevel); rank > 0 {
+			filter.where += " AND " + trustRankSQL("mi.trust_level") + " >= ?"
+			filter.args = append(filter.args, rank)
+		}
+		if opt.excludeGlobal {
+			filter.where += " AND mi.scope <> 'global'"
+		}
+	}
 	outcomeBoostExpr := "1.0"
 	if s.tableExists("memory_outcomes") {
 		outcomeBoostExpr = `max(0.1,
@@ -807,6 +859,7 @@ func (s *Store) searchMemories(query string, projectID, scope, kind, domain stri
 		       mi.access_count, mi.last_accessed, mi.valid_from, mi.valid_to, mi.superseded_at, mi.session_id, mi.trust_level,
 		       mi.ingested_at, mi.written_by,
 		       mi.trigger_condition, mi.utility_weight, mi.consolidated_from, mi.dream_keys, mi.derived_from,
+		       mi.source_type, mi.origin_revision, mi.verified_at, mi.verified_by, mi.revoked_at, mi.revoked_by, mi.revocation_reason,
 		       (1.0 - fts.rank)
 		       * CASE mi.kind
 				WHEN 'decision' THEN 1.5
@@ -1244,6 +1297,7 @@ func (s *Store) getMemoryTx(tx *sql.Tx, id int64) (*MemoryItem, error) {
 		        access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		        ingested_at, written_by,
 		        trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		        source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		        0 AS relevance_score
 		 FROM memory_items WHERE id = ?`,
 		id,
@@ -1263,6 +1317,7 @@ func (s *Store) scanMemoryItem(row *sql.Row) (*MemoryItem, error) {
 		&m.IngestedAt, &m.WrittenBy,
 		&m.TriggerCondition, &m.UtilityWeight, &m.ConsolidatedFrom,
 		&m.DreamKeys, &m.DerivedFrom,
+		&m.SourceType, &m.OriginRevision, &m.VerifiedAt, &m.VerifiedBy, &m.RevokedAt, &m.RevokedBy, &m.RevocationReason,
 		&m.RelevanceScore,
 	); err != nil {
 		return nil, err
@@ -1285,6 +1340,7 @@ func (s *Store) scanMemoryRow(rows rowScanner) (*MemoryItem, error) {
 		&m.IngestedAt, &m.WrittenBy,
 		&m.TriggerCondition, &m.UtilityWeight, &m.ConsolidatedFrom,
 		&m.DreamKeys, &m.DerivedFrom,
+		&m.SourceType, &m.OriginRevision, &m.VerifiedAt, &m.VerifiedBy, &m.RevokedAt, &m.RevokedBy, &m.RevocationReason,
 		&m.RelevanceScore,
 	); err != nil {
 		return nil, err
@@ -1552,6 +1608,7 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
 		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) < julianday(?) OR (julianday(updated_at) = julianday(?) AND id < ?)) AND status = 'active'
@@ -1589,6 +1646,7 @@ func (s *Store) MemoryTimeline(memoryID int64, count int) (*MemoryTimelineResult
 		       access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		       ingested_at, written_by,
 		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		       0 AS relevance_score
 		FROM memory_items
 		WHERE project_id = ? AND (julianday(updated_at) > julianday(?) OR (julianday(updated_at) = julianday(?) AND id > ?)) AND status = 'active'
@@ -1638,6 +1696,9 @@ func (s *Store) ForgetMemory(id int64, reason, actorID string) error {
 		if err != nil {
 			return err
 		}
+		if err := mutableMemory(existing); err != nil {
+			return err
+		}
 
 		// Archive the memory
 		_, err = s.execHook(tx,
@@ -1650,7 +1711,7 @@ func (s *Store) ForgetMemory(id int64, reason, actorID string) error {
 		}
 
 		// Write audit log
-		if err := s.logMemoryAudit(tx, id, auditActionArchive, actorID, existing.SessionID, existing.TrustLevel); err != nil {
+		if err := s.logMemoryAudit(tx, id, auditActionArchive, actorID, existing.SessionID, existing.TrustLevel, reason); err != nil {
 			return err
 		}
 
@@ -1669,11 +1730,14 @@ func (s *Store) ForgetMemory(id int64, reason, actorID string) error {
 // known at that point in time.
 func (s *Store) InvalidateMemory(id int64, reason string) error {
 	return s.withTx(func(tx *sql.Tx) error {
-		var oldStatus string
-		if err := tx.QueryRow(`SELECT status FROM memory_items WHERE id = ?`, id).Scan(&oldStatus); err != nil {
+		item, err := s.getMemoryTx(tx, id)
+		if err != nil {
 			return fmt.Errorf("invalidate memory %d: %w", id, err)
 		}
-		_, err := s.execHook(tx,
+		if err := mutableMemory(item); err != nil {
+			return err
+		}
+		_, err = s.execHook(tx,
 			`UPDATE memory_items SET
 			 valid_to = strftime('%Y-%m-%dT%H:%M:%f','now'),
 			 updated_at = strftime('%Y-%m-%dT%H:%M:%f','now')
@@ -1681,24 +1745,35 @@ func (s *Store) InvalidateMemory(id int64, reason string) error {
 		if err != nil {
 			return fmt.Errorf("invalidate memory %d: %w", id, err)
 		}
-		return nil
+		return s.logMemoryAudit(tx, id, "invalidate", item.ActorID, item.SessionID, item.TrustLevel, reason)
 	})
 }
 
 // AddRelation creates a typed relation between two memory items.
 func (s *Store) AddRelation(fromID, toID int64, relation string) error {
-	_, err := s.execHook(s.db,
-		`INSERT OR IGNORE INTO memory_relations (from_obs_id, to_obs_id, relation) VALUES (?, ?, ?)`,
-		fromID, toID, relation)
-	return err
+	return s.changeRelation(fromID, toID, relation, "add_relation",
+		`INSERT OR IGNORE INTO memory_relations (from_obs_id, to_obs_id, relation) VALUES (?, ?, ?)`)
 }
 
 // RemoveRelation removes a relation between two memory items.
 func (s *Store) RemoveRelation(fromID, toID int64, relation string) error {
-	_, err := s.execHook(s.db,
-		`DELETE FROM memory_relations WHERE from_obs_id = ? AND to_obs_id = ? AND relation = ?`,
-		fromID, toID, relation)
-	return err
+	return s.changeRelation(fromID, toID, relation, "remove_relation",
+		`DELETE FROM memory_relations WHERE from_obs_id = ? AND to_obs_id = ? AND relation = ?`)
+}
+
+func (s *Store) changeRelation(fromID, toID int64, relation, action, query string) error {
+	return s.withTx(func(tx *sql.Tx) error {
+		res, err := s.execHook(tx, query, fromID, toID, relation)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		snapshot, _ := json.Marshal(map[string]any{"from_id": fromID, "to_id": toID, "relation": relation})
+		return appendAuditLogTx(tx, AuditLogEntry{ObsID: fmt.Sprintf("rel-%d-%d", fromID, toID),
+			Action: action, Snapshot: string(snapshot)})
+	})
 }
 
 // GetRelated returns memory items related to the given ID.
@@ -1709,6 +1784,7 @@ func (s *Store) GetRelated(id int64, relation string) ([]MemoryItem, error) {
 	          m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 	          ingested_at, written_by,
 	          trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+	          source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 	          0 AS relevance_score
 	          FROM memory_items m
 	          JOIN memory_relations r ON (r.to_obs_id = m.id OR r.from_obs_id = m.id)
@@ -1753,6 +1829,7 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 		     access_count, last_accessed, valid_from, valid_to, superseded_at, session_id, trust_level,
 		     ingested_at, written_by,
 		     trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		     source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN obs_entities oe ON oe.obs_id = m.id
@@ -1787,7 +1864,7 @@ func (s *Store) GetTemporalState(entity, asof, project string) ([]MemoryItem, er
 
 // GetLineage traces the evolution of a topic_key by following supersedes chains
 // from the most recent memory backwards through all predecessors (T2.3).
-func (s *Store) GetLineage(topicKey string) ([]MemoryItem, error) {
+func (s *Store) GetTopicLineage(topicKey string) ([]MemoryItem, error) {
 	if strings.TrimSpace(topicKey) == "" {
 		return nil, fmt.Errorf("topic_key is required")
 	}
@@ -1797,6 +1874,7 @@ func (s *Store) GetLineage(topicKey string) ([]MemoryItem, error) {
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		     m.ingested_at, m.written_by,
 		     m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
+		     m.source_type, m.origin_revision, m.verified_at, m.verified_by, m.revoked_at, m.revoked_by, m.revocation_reason,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN memory_relations r ON r.to_obs_id = m.id
@@ -1839,6 +1917,7 @@ func (s *Store) GetSupersededBy(obsID int64) ([]MemoryItem, error) {
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		     m.ingested_at, m.written_by,
 		     m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
+		     m.source_type, m.origin_revision, m.verified_at, m.verified_by, m.revoked_at, m.revoked_by, m.revocation_reason,
 		     0 AS relevance_score
 		 FROM memory_items m
 		 JOIN memory_relations r ON r.to_obs_id = m.id
@@ -1914,7 +1993,7 @@ func (s *Store) GenerateConsolidationCandidates(project, domain string, dryRun b
 	query := `
 		SELECT id, title, project_id, COALESCE(domain, '') AS dom, kind
 		FROM memory_items
-		WHERE status = 'active' AND classification = 'observational'`
+		WHERE status = 'active' AND revoked_at = '' AND classification = 'observational'`
 	args := []any{}
 	if project != "" {
 		query += ` AND project_id = ?`
@@ -1993,18 +2072,9 @@ func (s *Store) GenerateConsolidationCandidates(project, domain string, dryRun b
 			continue
 		}
 
-		_, err := s.execHook(s.db,
-			`INSERT INTO memory_items
-			 (project_id, actor_id, kind, scope, title, body, tags, source, status,
-			  domain, classification, trust_level, consolidated_from, session_id, expires_at,
-			  evidence_json, applies_to_json, related_json, written_by, utility_weight,
-			  trigger_condition, consolidated_from)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			g.ProjectID, "agent", g.Kind, MemoryScopeProject,
-			candTitle, candBody, "[]", "consolidation",
-			MemoryStatusCandidate, g.Domain, "tactical", "system",
-			idsStr, "", nil, "", "", "", "consolidation", 0.0, "", idsStr,
-		)
+		_, err := s.AddMemory(AddMemoryParams{ProjectID: g.ProjectID, Kind: g.Kind, Scope: MemoryScopeProject,
+			Title: candTitle, Body: candBody, Source: "consolidation", Domain: g.Domain,
+			Classification: "tactical", TrustLevel: "agent", ConsolidatedFrom: idsStr, initialStatus: MemoryStatusCandidate})
 		if err != nil {
 			return created, summaries, fmt.Errorf("insert candidate %s: %w", candTitle, err)
 		}
@@ -2048,7 +2118,8 @@ func (s *Store) GetConsolidationCandidates(project, domain string) ([]Consolidat
 		       domain, evidence_json, applies_to_json, related_json, classification,
 		       access_count, last_accessed, valid_from, valid_to, superseded_at,
 		       session_id, trust_level, ingested_at, written_by,
-		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from, 0 AS relevance_score
+		       trigger_condition, utility_weight, consolidated_from, dream_keys, derived_from,
+		       source_type, origin_revision, verified_at, verified_by, revoked_at, revoked_by, revocation_reason, 0 AS relevance_score
 		FROM memory_items
 		WHERE status = ?`
 	args := []any{MemoryStatusCandidate}
@@ -2148,7 +2219,7 @@ func (s *Store) MarkConsolidated(candidateID, consolidatedMemoryID int64) error 
 			_, err = s.execHook(tx,
 				`UPDATE memory_items
 				 SET status = 'archived', superseded_by = ?, superseded_at = `+nowExpr+`, updated_at = `+nowExpr+`, written_by = 'consolidation'
-				 WHERE id = ?`,
+				 WHERE id = ? AND status <> 'revoked' AND revoked_at = ''`,
 				consolidatedMemoryID, sid,
 			)
 			if err != nil {

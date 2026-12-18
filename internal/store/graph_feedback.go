@@ -148,15 +148,18 @@ func (s *Store) GraphContext(project, entity string, limit int) ([]MemoryItem, e
 		     m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 		     m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		     m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from, m.dream_keys, m.derived_from,
+		     m.source_type, m.origin_revision, m.verified_at, m.verified_by, m.revoked_at, m.revoked_by, m.revocation_reason,
 		     0 AS relevance_score
 		FROM entities e
 		JOIN obs_entities oe ON oe.entity_id = e.id
 		JOIN memory_items m ON m.id = oe.obs_id
-		WHERE m.status = ? AND ` + derivedSourceEligibleSQL("m")
-	args := []any{MemoryStatusActive, "now", "now"}
+		WHERE m.status = ? AND m.revoked_at = '' AND m.superseded_by IS NULL AND ` +
+		notExpiredSQL("m") + " AND " + validAtSQL("m") + " AND " + derivedSourceEligibleSQL("m")
+	args := []any{MemoryStatusActive, "now", "now", "now", "now"}
 	if project != "" {
-		q += ` AND e.project_key = ?`
-		args = append(args, project)
+		project, _ = NormalizeProject(project)
+		q += ` AND e.project_key = ? AND m.project_id = ?`
+		args = append(args, project, project)
 	}
 	if entity != "" {
 		q += ` AND lower(e.name) = lower(?)`

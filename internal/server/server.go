@@ -540,6 +540,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /memories/{id}/timeline", s.handleMemoryTimeline)
 	s.mux.HandleFunc("GET /memories/{id}/revisions", s.handleMemoryRevisions)
 	s.mux.HandleFunc("DELETE /memories/{id}", s.handleDeleteMemory)
+	s.mux.HandleFunc("POST /api/memories/{id}/revoke", s.handleRevokeMemory)
+	s.mux.HandleFunc("POST /api/memories/{id}/verify", s.handleVerifyMemory)
+	s.mux.HandleFunc("GET /api/memories/{id}/lineage", s.handleMemoryLineage)
+	s.mux.HandleFunc("GET /api/conflicts", s.handleListConflicts)
+	s.mux.HandleFunc("POST /api/conflicts/{id}/resolve", s.handleResolveConflict)
+	s.mux.HandleFunc("GET /api/audit/verify", s.handleVerifyAudit)
+	s.mux.HandleFunc("GET /api/audit", s.handleGetAudit)
 
 	// Pack (context pack assembly)
 	s.mux.HandleFunc("POST /pack", s.handlePack)
@@ -1611,6 +1618,11 @@ func (s *Server) handleAddMemory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.logAudit(r, fmt.Sprintf("mem-%d", memID), "create", body.ProjectID)
+	if s.conflictConfig.Enabled != ConflictEnabledOff {
+		if _, err := s.store.DetectAndRecordConflicts(body.ProjectID, memID); err != nil {
+			log.Printf("[ohara] memory %d conflict detection: %v", memID, err)
+		}
+	}
 	s.notifyWrite()
 
 	resp := map[string]any{"id": memID}

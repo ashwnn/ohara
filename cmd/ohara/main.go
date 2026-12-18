@@ -245,6 +245,10 @@ func printUsage() {
 	fmt.Println("  setup [agent]      Set up plugin for an agent")
 	fmt.Println("  prime [project]   Build AI-optimised context pack for injection")
 	fmt.Println("  pack [project]    Build context pack from memory items")
+	fmt.Println("  revoke <id>       Withdraw a memory and its descendants")
+	fmt.Println("  verify <id>       Record memory verification")
+	fmt.Println("  conflicts         List recorded memory conflicts")
+	fmt.Println("  audit [verify|log]  Verify the audit chain or view recent entries")
 	fmt.Println("  dream             Enrich memories offline using a local model")
 	fmt.Println("  jobs run --once   Drain durable memory jobs once")
 	fmt.Println("  validate          Validate database schema and data integrity")
@@ -2107,7 +2111,8 @@ func main() {
 	case "serve", "mcp", "tui", "search", "save", "timeline",
 		"context", "stats", "export", "import", "sync",
 		"setup", "projects", "jobs",
-		"prime", "pack", "dream", "validate", "doctor", "consolidate", "tools":
+		"prime", "pack", "dream", "validate", "doctor", "consolidate", "tools",
+		"revoke", "verify", "conflicts", "audit":
 		cfg, err := store.DefaultConfig()
 		if err != nil {
 			fatal("config: " + err.Error())
@@ -2159,6 +2164,10 @@ func main() {
 			cmdConsolidate(cfg)
 		case "tools":
 			cmdTools(cfg)
+		case "revoke", "verify", "conflicts", "audit":
+			if err := runTrustCommand(cfg, cmd, os.Args[2:], os.Stdout); err != nil {
+				fatal(err)
+			}
 		case "project-id":
 			cmdProjectID(cfg)
 		}

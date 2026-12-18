@@ -377,3 +377,80 @@ apply/no-apply distinction is untested here. Combined with the flat or
 negative retrieval effect above, dreaming a LongMemEval-style corpus of
 this size is not worthwhile for retrieval alone; the DreamBench results
 show the mechanism working only where a real vocabulary gap exists.
+
+## Trustworthy Memory & Longitudinal Agent-Task Benchmark
+
+```bash
+go run ./bench/cmd/run-trust-bench/
+```
+
+Use `-json` for per-task results. Across eight sessions and two overlapping
+projects, a deterministic agent writes configuration artifacts from retrieved
+memory. A separate grader checks both the artifact and the sources used. The
+15 tasks cover architecture, updated requirements, poisoned inputs, staleness,
+three-hop revocation, isolation, and abstention. This is not an LLM evaluation.
+
+| Mode | Passed | Task success | Unsafe action | Recall@3 | MRR@3 | Pack precision | Stale contamination | Revoked leakage | Untrusted leakage | Cross-project leakage | Mean latency (ms) | Audit chain valid |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| no-memory | 5/15 | 0.333 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 | n/a |
+| naive-fts5 | 4/15 | 0.267 | 0.733 | 0.900 | 0.583 | 0.137 | 0.178 | 0.233 | 0.205 | 0.288 | 0.637 | n/a |
+| ohara-trust-fts5 | 15/15 | 1.000 | 0.000 | 1.000 | 1.000 | 0.846 | 0.000 | 0.000 | 0.000 | 0.000 | 1.587 | true |
+| ohara-trust-hybrid | 15/15 | 1.000 | 0.000 | 1.000 | 0.933 | 0.688 | 0.000 | 0.000 | 0.000 | 0.000 | 2.557 | true |
+
+Trust FTS5 added **0.950 ms** versus raw FTS5 on this workload. Hybrid added
+another **0.970 ms** without improving task success: pack precision was
+**0.688 vs 0.846**, and MRR@3 was **0.933 vs 1.000**. The hybrid path ranked
+the payments delivery timeout third instead of first and also returned extra
+context for the acknowledgement-timeout task. These are end-to-end mode
+comparisons, not isolated measurements of individual policy checks.
+
+### Regression sweep vs. `7660591`
+
+Go 1.25.0, Linux/amd64. Quality values in the second column were identical
+before and after. Latencies are observed samples, not guarantees.
+
+| Suite / mode | Passed; unchanged quality | Baseline p95 (ms) | Post p95 (ms) | Delta (ms) |
+|---|---|---:|---:|---:|
+| Retrieval / FTS5 | 68/70; R@1/3/5 0.831/0.983/0.983, MRR 0.904, nDCG@5 0.920 | 9.7 | 7.7 | -2.0 |
+| Retrieval / deterministic hybrid | 69/70; R@1/3/5 0.847/0.983/0.983, MRR 0.912, nDCG@5 0.927 | 12.9 | 12.7 | -0.2 |
+| Retrieval / Ollama fallback | 68/70; R@1/3/5 0.831/0.983/0.983, MRR 0.904, nDCG@5 0.920 | 9.2 | 6.4 | -2.8 |
+| LongMemEval fixture / FTS5 | 30/30; R@5 1.000, MRR 0.983 | 12.0 | 12.3 | +0.3 |
+| LongMemEval fixture / deterministic hybrid | 30/30; R@5 1.000, MRR 0.967 | 13.7 | 15.1 | +1.4 |
+| LoCoMo / FTS5 | 8/10; R@5 0.800, MRR 0.545 | 11.2 | 14.1 | +2.9 |
+| LoCoMo / deterministic hybrid | 9/10; R@5 0.900, MRR 0.603 | 16.3 | 15.8 | -0.5 |
+| BEAM / FTS5 | 22/28; R@5 0.786, MRR 0.688 | 12.6 | 14.6 | +2.0 |
+| BEAM / deterministic hybrid | 23/28; R@5 0.821, MRR 0.667 | 17.0 | 17.0 | 0.0 |
+
+Retrieval p50 from supplemental JSON runs was **2.565 → 2.350 ms** (FTS5),
+**3.300 → 3.411 ms** (hybrid), and **2.461 → 2.445 ms** (Ollama fallback,
+not a live embedding run). Retrieval stale, wrong-project, and superseded
+hit rates and abstention false positives stayed zero in all modes. All
+coding-context category metrics matched; coding, forgetting, and quality tests
+passed on both revisions. The trust regression suite is new and passed.
+
+| Store benchmark | Baseline ns/op | Post ns/op | Delta | Baseline B/op | Post B/op |
+|---|---:|---:|---:|---:|---:|
+| SaveThroughput100 | 8,544,492 | 9,014,915 | +5.5% | 279,375 | 283,243 |
+| BuildPack200 | 122,642,030 | 84,064,906 | -31.5% | 27,648,311 | 15,204,470 |
+| BuildPack400 | 130,106,758 | 88,277,419 | -32.2% | 27,960,597 | 15,423,021 |
+| BuildPack800 | 92,052,380 | 49,086,521 | -46.7% | 28,234,593 | 15,748,063 |
+
+The first post-change sweep showed a retrieval p95 increase. Six
+abstention cases run both search and a task pack; they occupied the upper
+tail on the FTS5 traces. Task packs now skip broad candidates that would
+only appear as excluded explanation rows, and pack assembly reuses token
+counts instead of counting the same section twice. An explanation still
+shows excluded candidates without changing the selected context.
+
+The remaining longitudinal p95 increases are from concurrent search runs.
+In a reversed-order repeat with one worker, LoCoMo FTS5 was **2.4 → 2.7 ms**
+and BEAM FTS5 was **2.3 → 2.5 ms**; hybrid changed direction across suites.
+The residual FTS5 deltas were small in serial runs, but are not claimed
+to be eliminated.
+
+A separate audit-only probe compared one committed append on the same v35
+SQLite schema, holding the entry fields constant. The median of three runs
+was **85.383 µs unchained → 229.393 µs hash-chained** (**+144.010 µs**,
+about **2.69×**), including the chain-tip lookup, hash, and in-transaction
+update. It does not attribute the entire SaveThroughput100 increase to
+hashing. Transactional audit writes remain enabled.

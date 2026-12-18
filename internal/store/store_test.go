@@ -4964,7 +4964,11 @@ func TestLogAuditActionValues(t *testing.T) {
 			session_id TEXT,
 			trust_level TEXT,
 			ts         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
-			snapshot   TEXT
+			snapshot   TEXT,
+			seq        INTEGER NOT NULL DEFAULT 0,
+			prev_hash  TEXT NOT NULL DEFAULT '',
+			entry_hash TEXT NOT NULL DEFAULT '',
+			reason     TEXT NOT NULL DEFAULT ''
 		)`); err != nil {
 		t.Fatalf("create audit_log table: %v", err)
 	}

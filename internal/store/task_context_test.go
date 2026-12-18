@@ -16,6 +16,39 @@ func taskParams(t *testing.T, p PackParams, task string) PackParams {
 	return p
 }
 
+func TestTaskPackExplanationDoesNotChangeSelection(t *testing.T) {
+	s := newTestStore(t)
+	s.cfg.RetrievalMode = "fts5"
+	for _, title := range []string{"webhook retry", "design palette"} {
+		if _, err := s.AddMemory(AddMemoryParams{
+			ProjectID: "parity", Kind: MemoryKindDecision, Title: title, Body: title,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		task string
+		want int
+	}{{"webhook retry", 1}, {"unrelated topic", 0}} {
+		params := PackParams{ProjectID: "parity", Task: tc.task, ExcludeGlobal: true}
+		plain, err := s.BuildPack(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		params.Explain = true
+		explained, err := s.BuildPack(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plain.ItemCount != tc.want || plain.Pack != explained.Pack || plain.Truncated != explained.Truncated || plain.TokenCount != explained.TokenCount {
+			t.Fatalf("task %q changed selection: plain=%+v explained=%+v", tc.task, plain, explained)
+		}
+		if len(plain.Explain) != 0 || len(explained.Explain) != 2 {
+			t.Fatalf("task %q lost explanation rows: plain=%+v explained=%+v", tc.task, plain.Explain, explained.Explain)
+		}
+	}
+}
+
 func TestTaskContextSelectionAndSafety(t *testing.T) {
 	s := newTestStore(t)
 	s.cfg.RetrievalMode = "fts5"

@@ -79,7 +79,7 @@ func (s *Store) SetDreamKeys(id int64, keys string, version int) error {
 // operation-specific eligibility and progress filters are applied.
 func (s *Store) ListDreamSourceIDs(project string) ([]int64, error) {
 	query := `SELECT m.id FROM memory_items m
-		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m")
+		WHERE m.status = 'active' AND m.revoked_at = '' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m")
 	args := []any{"now", "now", "now", "now"}
 	if project != "" {
 		project, _ = NormalizeProject(project)
@@ -116,9 +116,10 @@ func (s *Store) ListDreamMemories(op, project string, version, limit int) ([]Mem
 		m.domain, m.evidence_json, m.applies_to_json, m.related_json, m.classification,
 		m.access_count, m.last_accessed, m.valid_from, m.valid_to, m.superseded_at, m.session_id, m.trust_level,
 		m.ingested_at, m.written_by, m.trigger_condition, m.utility_weight, m.consolidated_from,
-		m.dream_keys, m.derived_from, 0 AS relevance_score
+		m.dream_keys, m.derived_from,
+		m.source_type, m.origin_revision, m.verified_at, m.verified_by, m.revoked_at, m.revoked_by, m.revocation_reason, 0 AS relevance_score
 		FROM memory_items m LEFT JOIN dream_progress p ON p.memory_id = m.id AND p.op = ?
-		WHERE m.status = 'active' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m") + `
+		WHERE m.status = 'active' AND m.revoked_at = '' AND ` + notExpiredSQL("m") + ` AND ` + unreplacedSQL("m") + ` AND ` + validAtSQL("m") + ` AND ` + derivedSourceEligibleSQL("m") + `
 		AND (p.memory_id IS NULL OR p.prompt_version < ? OR p.source_updated_at <> m.updated_at`
 	args := []any{op, "now", "now", "now", "now", version}
 	if op == "cues" {
@@ -302,7 +303,7 @@ func (s *Store) AddDreamFact(source MemoryItem, text, keys string) (int64, bool,
 		Domain: source.Domain, TrustLevel: source.TrustLevel, Kind: MemoryKindDiscovery,
 		Classification: source.Classification, Title: text, Body: text, Source: "dream", WrittenBy: "dream",
 		IdempotencyKey: key,
-		dreamKeys:      keys, derivedFrom: &source.ID, dreamExpiresAt: source.ExpiresAt,
+		dreamKeys:      keys, derivedFrom: &source.ID, dreamExpiresAt: source.ExpiresAt, parentRevision: source.UpdatedAt,
 	})
 	if err != nil {
 		if existing, findErr := find(); findErr == nil {

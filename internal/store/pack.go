@@ -94,6 +94,9 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 	}
 
 	result := &contextSelection{budget: budget}
+	if p.ExcludeGlobal && strings.TrimSpace(p.ProjectID) == "" {
+		return result, nil
+	}
 
 	candidates, err := s.collectPackCandidates(&p)
 	if err != nil {
@@ -110,6 +113,12 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 
 	if strings.TrimSpace(p.Task) != "" {
 		restrictTaskRanks(candidates, p)
+		if !p.Explain {
+			candidates = slices.DeleteFunc(candidates, func(item MemoryItem) bool {
+				_, matched := p.taskRanks[item.ID]
+				return !matched
+			})
+		}
 	}
 	scoredCandidates, err := s.scorePackCandidates(candidates, p)
 	if err != nil {
@@ -126,8 +135,7 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 			continue
 		}
 
-		itemSection := formatMemorySection(cand.Item)
-		itemTokens := token.Count(itemSection)
+		itemTokens := cand.TokenEstimate
 		include := false
 		reason := "excluded: exceeds remaining token budget"
 		body := cand.Item.Body
@@ -135,8 +143,7 @@ func (s *Store) selectContext(p PackParams) (*contextSelection, error) {
 
 		if itemTokens > remainingBudget && itemTokens <= remainingBudget+200 && remainingBudget > 60 {
 			body = TruncateSearchDisplay(cand.Item.Body, remainingBudget-50)
-			itemSection = formatMemorySectionWithBody(cand.Item, body)
-			itemTokens = token.Count(itemSection)
+			itemTokens = token.Count(formatMemorySectionWithBody(cand.Item, body))
 			if itemTokens <= remainingBudget {
 				include = true
 				truncated = body != cand.Item.Body
@@ -217,8 +224,8 @@ func formatMemorySection(item MemoryItem) string {
 	}
 	annotations += derivedFromAnnotation(item)
 	bodyLine := item.Body
-	if token.CountStrict(bodyLine) > 100 {
-		bodyLine = bodyLine + fmt.Sprintf(" [%d tokens]", token.CountStrict(item.Body))
+	if n := token.CountStrict(bodyLine); n > 100 {
+		bodyLine = bodyLine + fmt.Sprintf(" [%d tokens]", n)
 	}
 	return fmt.Sprintf("**%s** (%s)%s%s\n%s",
 		item.Title, item.Kind, tags, annotations, bodyLine)
@@ -239,8 +246,8 @@ func formatMemorySectionWithBody(item MemoryItem, body string) string {
 	}
 	annotations += derivedFromAnnotation(item)
 	bodyLine := body
-	if token.CountStrict(body) > 100 {
-		bodyLine = body + fmt.Sprintf(" [%d tokens truncated]", token.CountStrict(body))
+	if n := token.CountStrict(body); n > 100 {
+		bodyLine = body + fmt.Sprintf(" [%d tokens truncated]", n)
 	}
 	return fmt.Sprintf("**%s** (%s)%s%s\n%s",
 		item.Title, item.Kind, tags, annotations, bodyLine)

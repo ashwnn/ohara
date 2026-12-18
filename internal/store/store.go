@@ -200,6 +200,7 @@ const (
 	MemoryStatusArchived   = "archived"
 	MemoryStatusSuperseded = "superseded"
 	MemoryStatusCandidate  = "candidate"
+	MemoryStatusRevoked    = "revoked"
 )
 
 // MemoryItem represents a curated, typed, versioned memory record.
@@ -246,6 +247,13 @@ type MemoryItem struct {
 	ConsolidatedFrom string  `json:"consolidated_from,omitempty"` // comma-separated source obs_ids
 	DreamKeys        string  `json:"dream_keys,omitempty"`
 	DerivedFrom      *int64  `json:"derived_from,omitempty"`
+	SourceType       string  `json:"source_type,omitempty"`
+	OriginRevision   string  `json:"origin_revision,omitempty"`
+	VerifiedAt       string  `json:"verified_at,omitempty"`
+	VerifiedBy       string  `json:"verified_by,omitempty"`
+	RevokedAt        string  `json:"revoked_at,omitempty"`
+	RevokedBy        string  `json:"revoked_by,omitempty"`
+	RevocationReason string  `json:"revocation_reason,omitempty"`
 
 	// Computed at query time — not stored
 	RelevanceScore float64 `json:"relevance_score,omitempty"` // FTS composite score (0 for non-search queries)
@@ -514,30 +522,42 @@ type PackExplainEntry struct {
 
 // PackParams holds the parameters for building a context pack.
 type PackParams struct {
-	ProjectID       string   `json:"project_id"`
-	SessionID       string   `json:"session_id,omitempty"`
-	BudgetTokens    int      `json:"budget_tokens"`
-	Domain          string   `json:"domain,omitempty"`
-	Asof            string   `json:"asof,omitempty"`
-	Task            string   `json:"task,omitempty"`
-	Explain         bool     `json:"explain,omitempty"`
-	Kinds           []string `json:"kinds,omitempty"`
-	Files           []string `json:"files,omitempty"`
-	LowTrust        bool     `json:"-"`
-	MaxBudgetTokens int      `json:"-"`
-	taskRanks       map[int64]int
+	ProjectID        string   `json:"project_id"`
+	SessionID        string   `json:"session_id,omitempty"`
+	BudgetTokens     int      `json:"budget_tokens"`
+	Domain           string   `json:"domain,omitempty"`
+	Asof             string   `json:"asof,omitempty"`
+	Task             string   `json:"task,omitempty"`
+	Explain          bool     `json:"explain,omitempty"`
+	Kinds            []string `json:"kinds,omitempty"`
+	Files            []string `json:"files,omitempty"`
+	LowTrust         bool     `json:"-"`
+	IncludeUntrusted bool     `json:"include_untrusted,omitempty"`
+	ExcludeGlobal    bool     `json:"exclude_global,omitempty"`
+	MaxBudgetTokens  int      `json:"-"`
+	taskRanks        map[int64]int
+}
+
+type PackOptions = PackParams
+type PrimeOptions = PackParams
+
+type SearchOptions struct {
+	MinTrustLevel string
+	excludeGlobal bool
 }
 
 // AddMemoryParams holds the parameters for creating a new memory item.
 type AddMemoryParams struct {
-	ProjectID string   `json:"project_id"`
-	Kind      string   `json:"kind"`
-	Scope     string   `json:"scope"`
-	Title     string   `json:"title"`
-	Body      string   `json:"body"`
-	Tags      []string `json:"tags"`
-	Source    string   `json:"source"`
-	ActorID   string   `json:"actor_id"`
+	ProjectID      string   `json:"project_id"`
+	Kind           string   `json:"kind"`
+	Scope          string   `json:"scope"`
+	Title          string   `json:"title"`
+	Body           string   `json:"body"`
+	Tags           []string `json:"tags"`
+	Source         string   `json:"source"`
+	ActorID        string   `json:"actor_id"`
+	SourceType     string   `json:"source_type,omitempty"`
+	OriginRevision string   `json:"origin_revision,omitempty"`
 
 	// P0 fields
 	Domain        string `json:"domain,omitempty"`
@@ -558,6 +578,8 @@ type AddMemoryParams struct {
 	dreamKeys        string
 	derivedFrom      *int64
 	dreamExpiresAt   *string
+	parentRevision   string
+	initialStatus    string
 }
 
 // UpdateMemoryParams holds the parameters for updating a memory item.
@@ -1113,7 +1135,7 @@ func (s *Store) Close() error {
 }
 
 // Current schema version — increment by 1 for each new migration.
-const currentSchemaVersion = 34
+const currentSchemaVersion = 35
 
 func (s *Store) migrate() error {
 	// Bootstrap schema_version table first so we can track applied migrations.
@@ -1516,23 +1538,7 @@ func (s *Store) applyMigration(version int) error {
 		if err := s.addColumnIfNotExists("memory_items", "trust_level", "TEXT NOT NULL DEFAULT 'system'"); err != nil {
 			return err
 		}
-		if _, err := s.execHook(s.db, `
-			CREATE TABLE IF NOT EXISTS audit_log (
-				id         INTEGER PRIMARY KEY AUTOINCREMENT,
-				obs_id     TEXT NOT NULL,
-				action     TEXT NOT NULL,
-				actor_id   TEXT,
-				session_id TEXT,
-				trust_level TEXT,
-				ts         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
-				snapshot   TEXT
-			)`); err != nil {
-			return err
-		}
-		if _, err := s.execHook(s.db, `CREATE INDEX IF NOT EXISTS idx_audit_obs ON audit_log(obs_id)`); err != nil {
-			return err
-		}
-		if _, err := s.execHook(s.db, `CREATE INDEX IF NOT EXISTS idx_audit_session ON audit_log(session_id)`); err != nil {
+		if err := s.ensureAuditTable(); err != nil {
 			return err
 		}
 
@@ -1929,6 +1935,58 @@ func (s *Store) applyMigration(version int) error {
 		if _, err := s.execHook(s.db, `CREATE UNIQUE INDEX IF NOT EXISTS idx_dream_fact_key
 			ON memory_items(derived_from, idempotency_key)
 			WHERE derived_from IS NOT NULL AND idempotency_key <> ''`); err != nil {
+			return err
+		}
+
+	case 35:
+		if err := s.ensureAuditTable(); err != nil {
+			return err
+		}
+		for _, name := range []string{"source_type", "origin_revision", "verified_at", "verified_by", "revoked_at", "revoked_by", "revocation_reason"} {
+			if err := s.addColumnIfNotExists("memory_items", name, "TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		for _, column := range []struct{ name, definition string }{
+			{"seq", "INTEGER NOT NULL DEFAULT 0"},
+			{"prev_hash", "TEXT NOT NULL DEFAULT ''"},
+			{"entry_hash", "TEXT NOT NULL DEFAULT ''"},
+			{"reason", "TEXT NOT NULL DEFAULT ''"},
+		} {
+			if err := s.addColumnIfNotExists("audit_log", column.name, column.definition); err != nil {
+				return err
+			}
+		}
+		if _, err := s.execHook(s.db, `
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_seq ON audit_log(seq) WHERE seq > 0;
+			CREATE TABLE IF NOT EXISTS memory_lineage (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				child_id INTEGER NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+				parent_id INTEGER NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+				relation_type TEXT NOT NULL,
+				parent_revision TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+				UNIQUE(child_id, parent_id, relation_type)
+			);
+			CREATE INDEX IF NOT EXISTS idx_lineage_child ON memory_lineage(child_id);
+			CREATE INDEX IF NOT EXISTS idx_lineage_parent ON memory_lineage(parent_id);
+			CREATE TABLE IF NOT EXISTS memory_conflicts (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				project_id TEXT NOT NULL,
+				memory_a_id INTEGER NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+				memory_b_id INTEGER NOT NULL REFERENCES memory_items(id) ON DELETE CASCADE,
+				conflict_type TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'open',
+				resolution_action TEXT NOT NULL DEFAULT '',
+				resolved_by TEXT NOT NULL DEFAULT '',
+				resolved_at TEXT NOT NULL DEFAULT '',
+				winning_memory_id INTEGER REFERENCES memory_items(id) ON DELETE SET NULL,
+				reason TEXT NOT NULL DEFAULT '',
+				created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+				UNIQUE(memory_a_id, memory_b_id)
+			);
+			CREATE INDEX IF NOT EXISTS idx_conflicts_project_status ON memory_conflicts(project_id, status);
+		`); err != nil {
 			return err
 		}
 

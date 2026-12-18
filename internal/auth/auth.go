@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"strings"
 )
 
 // Role represents a granted access level for authorization decisions.
@@ -135,6 +136,25 @@ func RequireProject(claims *Claims, project string) error {
 		return ErrProjectNotAllowed
 	}
 	return nil
+}
+
+// ProjectAllowlist returns the projects available to the active principal.
+func ProjectAllowlist(ctx context.Context) []string {
+	if claims := ClaimsFromContext(ctx); claims != nil {
+		return claims.AllowedProjects
+	}
+	return nil
+}
+
+// RequestActor prefers the authenticated principal over a caller-supplied label.
+func RequestActor(ctx context.Context, actor, fallback string) string {
+	if claims := ClaimsFromContext(ctx); claims != nil && claims.Subject != "" {
+		return claims.Subject
+	}
+	if actor = strings.TrimSpace(actor); actor != "" {
+		return actor
+	}
+	return fallback
 }
 
 // Authenticator validates bearer tokens and returns the associated Claims.
