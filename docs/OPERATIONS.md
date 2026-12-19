@@ -41,8 +41,14 @@ ohara audit log --limit 20
 ```
 
 Verification records who checked a memory and when; it does not restore an
-expired or revoked memory. Audit verification exits non-zero if it detects
-tampering. Pre-chain entries are counted separately and cannot be verified.
+expired or revoked memory. Revoked content is not returned by direct memory
+reads. When revocation or replacement makes an open conflict obsolete, the
+conflict is closed with resolution action `retired`.
+
+Audit verification exits non-zero if it detects tampering. Pre-chain entries
+are counted separately and cannot be verified. The result's `legacy_hashes`
+count identifies older chained entries whose hashes do not cover session IDs;
+new entries include the session ID.
 
 | HTTP endpoint | Body or query options |
 | --- | --- |

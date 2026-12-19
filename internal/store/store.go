@@ -1135,7 +1135,7 @@ func (s *Store) Close() error {
 }
 
 // Current schema version — increment by 1 for each new migration.
-const currentSchemaVersion = 35
+const currentSchemaVersion = 36
 
 func (s *Store) migrate() error {
 	// Bootstrap schema_version table first so we can track applied migrations.
@@ -1988,6 +1988,39 @@ func (s *Store) applyMigration(version int) error {
 			CREATE INDEX IF NOT EXISTS idx_conflicts_project_status ON memory_conflicts(project_id, status);
 		`); err != nil {
 			return err
+		}
+
+	case 36:
+		if _, err := s.execHook(s.db, `
+			INSERT INTO memory_lineage (child_id, parent_id, relation_type, created_at)
+			SELECT c.id, p.id, 'derived_from', c.created_at
+			FROM memory_items c JOIN memory_items p ON p.id = c.derived_from AND p.project_id = c.project_id
+			WHERE c.id <> p.id AND NOT EXISTS (
+				SELECT 1 FROM memory_lineage l WHERE l.child_id = c.id AND l.parent_id = p.id
+			);
+			UPDATE memory_conflicts SET project_id = (
+				SELECT a.project_id FROM memory_items a WHERE a.id = memory_a_id
+			) WHERE EXISTS (
+				SELECT 1 FROM memory_items a JOIN memory_items b ON b.id = memory_b_id
+				WHERE a.id = memory_a_id AND a.project_id = b.project_id AND a.project_id <> memory_conflicts.project_id
+			);
+		`); err != nil {
+			return err
+		}
+		if s.tableExists("memory_relations") {
+			if _, err := s.execHook(s.db, `
+				INSERT INTO memory_lineage (child_id, parent_id, relation_type, created_at)
+				SELECT summary.id, candidate.id, 'consolidated_from', summary.created_at
+				FROM memory_relations r
+				JOIN memory_items candidate ON candidate.id = r.to_obs_id
+				JOIN memory_items summary ON summary.id = r.from_obs_id AND summary.project_id = candidate.project_id
+				WHERE r.relation = 'implements' AND candidate.superseded_by = summary.id
+					AND candidate.source = 'consolidation' AND candidate.consolidated_from <> ''
+					AND summary.source = 'consolidation' AND summary.id <> candidate.id
+				ON CONFLICT(child_id, parent_id, relation_type) DO NOTHING
+			`); err != nil {
+				return err
+			}
 		}
 
 	default:
@@ -3012,6 +3045,9 @@ func (s *Store) MigrateProject(oldName, newName string) (*MigrateResult, error) 
 		if err != nil {
 			return fmt.Errorf("migrate memory_items: %w", err)
 		}
+		if _, err := s.execHook(tx, `UPDATE memory_conflicts SET project_id = ? WHERE project_id = ?`, newName, oldName); err != nil {
+			return fmt.Errorf("migrate memory_conflicts: %w", err)
+		}
 
 		// Enqueue sync mutations so cloud sync picks up the migrated records.
 		// Same pattern used by EnrollProject and MergeProjects.
@@ -3229,6 +3265,9 @@ func (s *Store) MergeProjects(sources []string, canonical string) (*MergeResult,
 			_, err = s.execHook(tx, `UPDATE memory_items SET project_id = ? WHERE project_id = ?`, canonical, src)
 			if err != nil {
 				return fmt.Errorf("merge memory_items %q → %q: %w", src, canonical, err)
+			}
+			if _, err := s.execHook(tx, `UPDATE memory_conflicts SET project_id = ? WHERE project_id = ?`, canonical, src); err != nil {
+				return fmt.Errorf("merge memory_conflicts %q → %q: %w", src, canonical, err)
 			}
 
 			result.SourcesMerged = append(result.SourcesMerged, src)

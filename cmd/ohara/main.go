@@ -1279,7 +1279,6 @@ func realCmdValidate(cfg store.Config) {
 	defer rows.Close()
 
 	validClassifications := map[string]bool{"foundational": true, "tactical": true, "observational": true}
-	validTrustLevels := map[string]bool{"user": true, "system": true, "tool": true, "untrusted": true}
 	validKinds := store.ValidMemoryKinds
 
 	for rows.Next() {
@@ -1296,7 +1295,7 @@ func realCmdValidate(cfg store.Config) {
 			fmt.Printf("[FAIL] id=%d: invalid classification %q\n", id, classification)
 			failures++
 		}
-		if !validTrustLevels[trustLevel] {
+		if trustLevel != "untrusted" && store.TrustRank(trustLevel) == 0 {
 			fmt.Printf("[FAIL] id=%d: invalid trust_level %q\n", id, trustLevel)
 			failures++
 		}

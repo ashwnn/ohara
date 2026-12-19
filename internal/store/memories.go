@@ -283,6 +283,9 @@ func (s *Store) GetMemory(id int64) (*MemoryItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	if item.Status == MemoryStatusRevoked || item.RevokedAt != "" {
+		return nil, sql.ErrNoRows
+	}
 
 	// Update access stats for this retrieval (non-fatal, best-effort).
 	// Synchronous to avoid SQLITE_BUSY races in tests.
@@ -1920,14 +1923,16 @@ func (s *Store) GetSupersededBy(obsID int64) ([]MemoryItem, error) {
 		     m.source_type, m.origin_revision, m.verified_at, m.verified_by, m.revoked_at, m.revoked_by, m.revocation_reason,
 		     0 AS relevance_score
 		 FROM memory_items m
-		 JOIN memory_relations r ON r.to_obs_id = m.id
-		 WHERE r.from_obs_id = ?
-		   AND r.relation = ?
+		 WHERE m.id IN (
+		     SELECT from_obs_id FROM memory_relations WHERE to_obs_id = ? AND relation = ?
+		     UNION
+		     SELECT to_obs_id FROM memory_relations WHERE from_obs_id = ? AND relation = ?
+		 )
 		   AND m.status = ?
 		   AND ` + derivedSourceEligibleSQL("m") + `
 		 ORDER BY m.updated_at DESC`
 
-	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, MemoryStatusActive, "now", "now")
+	rows, err := s.queryItHook(s.db, query, obsID, RelationSupersedes, obsID, RelationSupersedes, MemoryStatusActive, "now", "now")
 	if err != nil {
 		return nil, err
 	}
@@ -1991,7 +1996,7 @@ func int64sToCommaString(ids []int64) string {
 func (s *Store) GenerateConsolidationCandidates(project, domain string, dryRun bool) (int, []string, error) {
 	// Query observational, active memories.
 	query := `
-		SELECT id, title, project_id, COALESCE(domain, '') AS dom, kind
+		SELECT id, title, project_id, COALESCE(domain, '') AS dom, kind, trust_level
 		FROM memory_items
 		WHERE status = 'active' AND revoked_at = '' AND classification = 'observational'`
 	args := []any{}
@@ -2011,17 +2016,19 @@ func (s *Store) GenerateConsolidationCandidates(project, domain string, dryRun b
 	}
 	defer rows.Close()
 
-	// Accumulate into groups keyed by (project_id, domain, kind).
-	type groupKey struct{ projectID, dom, kind string }
+	type groupKey struct {
+		projectID, dom, kind string
+		visibleToLowTrust    bool
+	}
 	groups := make(map[groupKey]*CandidateGroup)
 
 	for rows.Next() {
 		var id int64
-		var title, proj, dom, kind string
-		if err := rows.Scan(&id, &title, &proj, &dom, &kind); err != nil {
+		var title, proj, dom, kind, trust string
+		if err := rows.Scan(&id, &title, &proj, &dom, &kind, &trust); err != nil {
 			return 0, nil, fmt.Errorf("scan row: %w", err)
 		}
-		k := groupKey{projectID: proj, dom: dom, kind: kind}
+		k := groupKey{projectID: proj, dom: dom, kind: kind, visibleToLowTrust: VisibleTrustLevelsForLowTrust[trust]}
 		g, ok := groups[k]
 		if !ok {
 			g = &CandidateGroup{ProjectID: proj, Domain: dom, Kind: kind}
@@ -2194,6 +2201,12 @@ func (s *Store) MarkConsolidated(candidateID, consolidatedMemoryID int64) error 
 		if consolidated.Source != "consolidation" {
 			return fmt.Errorf("memory %d must have source='consolidation'", consolidatedMemoryID)
 		}
+		if err := mutableMemory(consolidated); err != nil {
+			return err
+		}
+		if err := s.recordLineageTx(tx, consolidatedMemoryID, candidateID, "consolidated_from", candidate.UpdatedAt); err != nil {
+			return fmt.Errorf("record candidate lineage: %w", err)
+		}
 
 		nowExpr := `strftime('%Y-%m-%dT%H:%M:%f','now')`
 		_, err = s.execHook(tx,
@@ -2216,6 +2229,19 @@ func (s *Store) MarkConsolidated(candidateID, consolidatedMemoryID int64) error 
 			if err != nil {
 				return fmt.Errorf("parse source id %q: %w", sidStr, err)
 			}
+			source, err := s.getMemoryTx(tx, sid)
+			if err != nil {
+				return fmt.Errorf("get source memory %d: %w", sid, err)
+			}
+			if err := mutableMemory(source); err != nil {
+				return err
+			}
+			if VisibleTrustLevelsForLowTrust[consolidated.TrustLevel] && !VisibleTrustLevelsForLowTrust[source.TrustLevel] {
+				return fmt.Errorf("consolidated memory cannot expose protected source %d", sid)
+			}
+			if err := s.recordLineageTx(tx, consolidatedMemoryID, sid, "consolidated_from", source.UpdatedAt); err != nil {
+				return fmt.Errorf("record source lineage: %w", err)
+			}
 			_, err = s.execHook(tx,
 				`UPDATE memory_items
 				 SET status = 'archived', superseded_by = ?, superseded_at = `+nowExpr+`, updated_at = `+nowExpr+`, written_by = 'consolidation'
@@ -2234,14 +2260,14 @@ func (s *Store) MarkConsolidated(candidateID, consolidatedMemoryID int64) error 
 			}
 		}
 
-	_, err = s.execHook(tx,
-		`INSERT OR IGNORE INTO memory_relations (from_obs_id, to_obs_id, relation) VALUES (?, ?, ?)`,
-		consolidatedMemoryID, candidateID, RelationImplements,
-	)
-	if err != nil {
-		return fmt.Errorf("link consolidated memory %d to candidate %d: %w", consolidatedMemoryID, candidateID, err)
-	}
-	return nil
+		_, err = s.execHook(tx,
+			`INSERT OR IGNORE INTO memory_relations (from_obs_id, to_obs_id, relation) VALUES (?, ?, ?)`,
+			consolidatedMemoryID, candidateID, RelationImplements,
+		)
+		if err != nil {
+			return fmt.Errorf("link consolidated memory %d to candidate %d: %w", consolidatedMemoryID, candidateID, err)
+		}
+		return nil
 	})
 }
 

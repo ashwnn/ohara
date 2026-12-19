@@ -211,6 +211,9 @@ func (s *Store) revokeMemoryTx(tx *sql.Tx, id int64, req RevokeRequest, now stri
 		revocation_reason = ?, valid_to = ?, updated_at = ? WHERE id = ?`, MemoryStatusRevoked, now, req.Actor, req.Reason, now, now, id); err != nil {
 		return false, err
 	}
+	if err := retireMemoryConflicts(tx, id, 0, req.Actor, now, "endpoint revoked"); err != nil {
+		return false, err
+	}
 	snapshot, _ := json.Marshal(map[string]any{"root_id": req.MemoryID, "previous_status": item.Status})
 	err = appendAuditLogTx(tx, AuditLogEntry{ObsID: fmt.Sprintf("mem-%d", id), Action: "revoke", ActorID: req.Actor,
 		SessionID: item.SessionID, TrustLevel: item.TrustLevel, Reason: req.Reason, Snapshot: string(snapshot)})
@@ -303,7 +306,7 @@ func (s *Store) ListConflictsScoped(projectID, status string, limit int, allowed
 	return conflicts, rows.Err()
 }
 
-var conflictValue = regexp.MustCompile(`^\s*([a-z0-9_. /-]+?)\s*(?:=|:|\bis\b|\buses?\b)\s+(.+?)\s*$|^\s*([a-z0-9_. /-]+?)\s*[=:]\s*(.+?)\s*$`)
+var conflictValue = regexp.MustCompile(`(?i)^\s*([a-z0-9_. /-]+?)\s*(?:=|:|\bis\b|\buses?\b)\s+(.+?)\s*$|^\s*([a-z0-9_. /-]+?)\s*[=:]\s*(.+?)\s*$`)
 var conflictPolarity = regexp.MustCompile(`\b(?:not|never|no)\b`)
 
 func detectDivergence(title, body, otherTitle, otherBody string) string {
@@ -318,10 +321,10 @@ func detectDivergence(title, body, otherTitle, otherBody string) string {
 	}
 	values := func(text string) map[string]string {
 		out := make(map[string]string)
-		for _, line := range strings.Split(strings.ToLower(text), "\n") {
+		for _, line := range strings.Split(text, "\n") {
 			m := conflictValue.FindStringSubmatch(line)
 			if len(m) > 0 {
-				out[normalized(firstNonEmpty(m[1], m[3]))] = strings.Trim(normalized(firstNonEmpty(m[2], m[4])), ".")
+				out[normalized(firstNonEmpty(m[1], m[3]))] = strings.Trim(strings.Join(strings.Fields(firstNonEmpty(m[2], m[4])), " "), ".")
 			}
 		}
 		return out
@@ -506,7 +509,27 @@ func (s *Store) resolveConflict(req ResolveConflictRequest, pairA, pairB int64, 
 	return &result, nil
 }
 
+func retireMemoryConflicts(tx *sql.Tx, id, exceptID int64, actor, now, reason string) error {
+	_, err := tx.Exec(`UPDATE memory_conflicts SET status = 'resolved', resolution_action = 'retired',
+		resolved_by = ?, resolved_at = ?, reason = ?
+		WHERE status = 'open' AND id <> ? AND (memory_a_id = ? OR memory_b_id = ?)`,
+		actor, now, reason, exceptID, id, id)
+	return err
+}
+
 func (s *Store) applyConflictResolution(tx *sql.Tx, req ResolveConflictRequest, a, b *MemoryItem, now, relation string) (*int64, error) {
+	switch req.Action {
+	case "supersede", "invalidate", "merge":
+		var eligible int
+		if err := tx.QueryRow(`SELECT count(*) FROM memory_items
+			WHERE id IN (?, ?) AND status = 'active' AND `+notExpiredSQL("")+` AND `+unreplacedSQL("")+` AND `+validAtSQL("")+`
+			AND `+derivedSourceEligibleSQL(""), a.ID, b.ID, now, now, now, now).Scan(&eligible); err != nil {
+			return nil, err
+		}
+		if eligible != 2 {
+			return nil, fmt.Errorf("conflict replacement requires two active, eligible memories")
+		}
+	}
 	var winner int64
 	var replaced []int64
 	switch req.Action {
@@ -578,6 +601,9 @@ func (s *Store) applyConflictResolution(tx *sql.Tx, req ResolveConflictRequest, 
 		}
 		if _, err := tx.Exec(`INSERT INTO memory_relations (from_obs_id, to_obs_id, relation, valid_from)
 			VALUES (?, ?, ?, ?) ON CONFLICT(from_obs_id, to_obs_id, relation) DO NOTHING`, winner, id, RelationSupersedes, now); err != nil {
+			return nil, err
+		}
+		if err := retireMemoryConflicts(tx, id, req.ConflictID, req.Actor, now, "endpoint superseded"); err != nil {
 			return nil, err
 		}
 	}
@@ -804,15 +830,25 @@ type AuditVerificationResult struct {
 	Valid          bool   `json:"valid"`
 	CheckedEntries int    `json:"checked_entries"`
 	LegacyEntries  int    `json:"legacy_entries"`
+	LegacyHashes   int    `json:"legacy_hashes,omitempty"`
 	InvalidSeq     int64  `json:"invalid_seq,omitempty"`
 	Error          string `json:"error,omitempty"`
 }
 
-func auditHash(e AuditLogEntry) string {
+func legacyAuditHash(e AuditLogEntry) string {
 	data := strings.Join([]string{strconv.FormatInt(e.Seq, 10), e.PrevHash, e.TS, e.Action,
 		e.ObsID, e.ActorID, e.TrustLevel, e.Reason, e.Snapshot}, "|")
 	hash := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(hash[:])
+}
+
+const auditHashV2Prefix = "v2:"
+
+func auditHash(e AuditLogEntry) string {
+	data, _ := json.Marshal([]string{strconv.FormatInt(e.Seq, 10), e.PrevHash, e.TS, e.Action,
+		e.ObsID, e.ActorID, e.SessionID, e.TrustLevel, e.Reason, e.Snapshot})
+	hash := sha256.Sum256(data)
+	return auditHashV2Prefix + hex.EncodeToString(hash[:])
 }
 
 func appendAuditLogTx(tx *sql.Tx, entry AuditLogEntry) error {
@@ -894,6 +930,7 @@ func (s *Store) VerifyAuditLog() (*AuditVerificationResult, error) {
 	defer rows.Close()
 	result := &AuditVerificationResult{Valid: true}
 	prevHash := ""
+	seenV2 := false
 	for rows.Next() {
 		e, err := scanAuditEntry(rows)
 		if err != nil {
@@ -903,11 +940,22 @@ func (s *Store) VerifyAuditLog() (*AuditVerificationResult, error) {
 			result.LegacyEntries++
 			continue
 		}
-		if e.Seq != int64(result.CheckedEntries)+1 || e.PrevHash != prevHash || e.EntryHash != auditHash(e) {
+		v2 := strings.HasPrefix(e.EntryHash, auditHashV2Prefix)
+		expected := ""
+		if v2 {
+			expected = auditHash(e)
+		} else if !seenV2 {
+			expected = legacyAuditHash(e)
+		}
+		if e.Seq != int64(result.CheckedEntries)+1 || e.PrevHash != prevHash || expected == "" || e.EntryHash != expected {
 			result.Valid = false
 			result.InvalidSeq = e.Seq
 			result.Error = fmt.Sprintf("invalid chain at audit row %d", e.ID)
 			return result, nil
+		}
+		seenV2 = seenV2 || v2
+		if !v2 {
+			result.LegacyHashes++
 		}
 		result.CheckedEntries++
 		prevHash = e.EntryHash

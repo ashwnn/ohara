@@ -9,6 +9,23 @@ import (
 	"github.com/ashwnn/ohara/internal/store"
 )
 
+func TestValidateAgentTrust(t *testing.T) {
+	stubExitWithPanic(t)
+	cfg := store.Config{DataDir: t.TempDir(), NoJobWorker: true, RetrievalMode: "fts5"}
+	st, err := store.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddMemory(store.AddMemoryParams{ProjectID: "ledger", Kind: store.MemoryKindConfig,
+		Title: "Agent config", Body: "Retry once", TrustLevel: "agent"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	realCmdValidate(cfg)
+}
+
 func TestTrustCommands(t *testing.T) {
 	cfg := store.Config{DataDir: t.TempDir(), NoJobWorker: true, RetrievalMode: "fts5"}
 	st, err := store.New(cfg)

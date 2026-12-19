@@ -34,6 +34,7 @@ func TestTrustMemoryRoutes(t *testing.T) {
 	srv := New(st, 0)
 	srv.SetAuthenticator(&stubRoleAuth{roles: []auth.Role{auth.RoleWrite}, allowedProjects: []string{"ledger"}})
 	h := srv.Handler()
+	trustRequest(t, h, "GET", fmt.Sprintf("/memories/%d", a), "", 200)
 	path := func(id int64, action string) string { return fmt.Sprintf("/api/memories/%d/%s", id, action) }
 	if got := trustRequest(t, h, "POST", path(a, "verify"), `{"actor":"spoofed"}`, 200); !strings.Contains(got, `"verified_by":"test"`) {
 		t.Fatalf("unexpected verification: %s", got)
@@ -65,6 +66,7 @@ func TestTrustMemoryRoutes(t *testing.T) {
 	if got := trustRequest(t, h, "POST", path(a, "revoke"), `{"reason":"withdrawn"}`, 200); !strings.Contains(got, fmt.Sprintf(`"cascaded_ids":[%d]`, b)) {
 		t.Fatalf("unexpected cascade: %s", got)
 	}
+	trustRequest(t, h, "GET", fmt.Sprintf("/memories/%d", a), "", 404)
 }
 
 func TestTrustConflictAndAuditRoutes(t *testing.T) {

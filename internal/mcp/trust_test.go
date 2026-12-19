@@ -62,6 +62,26 @@ func TestMCPTrustTools(t *testing.T) {
 	invokeTrust(t, reader, handleAuditVerify(s), nil, false)
 }
 
+func TestCompatFetchHidesRevokedContent(t *testing.T) {
+	s := newMCPTestStore(t)
+	id, err := s.AddMemory(store.AddMemoryParams{ProjectID: "ledger", Kind: store.MemoryKindDecision,
+		Title: "Withdrawn policy", Body: "Policy text", TrustLevel: "tool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := auth.ContextWithClaims(context.Background(), &auth.Claims{Roles: []auth.Role{auth.RoleRead}})
+	var req mcp.CallToolRequest
+	req.Params.Arguments = map[string]any{"id": float64(id)}
+	fetch := handleCompatFetch(s, MCPConfig{})
+	if got, err := fetch(ctx, req); err != nil || got == nil || got.IsError || got.StructuredContent == nil {
+		t.Fatalf("active policy fetch: %+v, %v", got, err)
+	}
+	if _, err := s.RevokeMemory(store.RevokeRequest{MemoryID: id, Actor: "reviewer", Reason: "withdrawn"}); err != nil {
+		t.Fatal(err)
+	}
+	invokeTrust(t, ctx, fetch, req.GetArguments(), true)
+}
+
 func TestMCPTrustConflicts(t *testing.T) {
 	s := newMCPTestStore(t)
 	a := createTestMemoryWithProject(t, s, "ledger")

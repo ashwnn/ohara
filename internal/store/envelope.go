@@ -217,10 +217,22 @@ func mergeEvidenceJSON(defaults []byte, provided string) string {
 		envelope = make(map[string]json.RawMessage)
 	}
 	for key, value := range evidence {
-		if key == "evidence" {
-			value = json.RawMessage(mergeEvidenceJSON(envelope[key], string(value)))
+		switch key {
+		case "evidence":
+			var supplied, generated map[string]json.RawMessage
+			if json.Unmarshal(value, &supplied) != nil || supplied == nil {
+				continue
+			}
+			_ = json.Unmarshal(envelope[key], &generated)
+			for field, generatedValue := range generated {
+				supplied[field] = generatedValue
+			}
+			envelope[key], _ = json.Marshal(supplied)
+		case "schema_version", "scope", "project_id", "session_id", "run_id", "source", "memory", "trust", "lifecycle":
+			continue
+		default:
+			envelope[key] = value
 		}
-		envelope[key] = value
 	}
 	merged, _ := json.Marshal(envelope)
 	return string(merged)

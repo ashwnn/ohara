@@ -8,6 +8,75 @@ import (
 	"testing"
 )
 
+func TestCallerEvidenceCannotOverrideEnvelope(t *testing.T) {
+	defaults := []byte(`{"source":{"agent":"actual"},"trust":{"level":"low"},"evidence":{"git_commit":"actual"}}`)
+	var got, want map[string]any
+	merged := mergeEvidenceJSON(defaults, `{"source":{"agent":"spoofed"},"trust":{"level":"high"},"session_id":"spoofed","issue":"42","evidence":{"git_commit":"spoofed","files":["db.go"]}}`)
+	if err := json.Unmarshal([]byte(merged), &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"source":{"agent":"actual"},"trust":{"level":"low"},"issue":"42","evidence":{"git_commit":"actual","files":["db.go"]}}`), &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged evidence = %s", merged)
+	}
+	if got := mergeEvidenceJSON(defaults, "[]"); got != string(defaults) {
+		t.Fatalf("non-object input changed defaults: %s", got)
+	}
+}
+
+func TestConsolidationVisibilityAndCascade(t *testing.T) {
+	s := dreamTestStore(t)
+	var protectedID int64
+	for i := range 6 {
+		level, prefix := "tool", "public"
+		if i >= 3 {
+			level, prefix = "user", "protected"
+		}
+		id := trustAdd(t, s, AddMemoryParams{Title: fmt.Sprintf("%s-%d", prefix, i), Classification: "observational", TrustLevel: level})
+		if i == 3 {
+			protectedID = id
+		}
+	}
+	if n, _, err := s.GenerateConsolidationCandidates("ledger", "", false); err != nil || n != 2 {
+		t.Fatalf("consolidation groups: %d, %v", n, err)
+	}
+	groups, err := s.GetConsolidationCandidates("ledger", "")
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("candidate groups: %+v, %v", groups, err)
+	}
+	var protectedCandidate int64
+	for _, group := range groups {
+		item := group.Candidate
+		if VisibleTrustLevelsForLowTrust[item.TrustLevel] {
+			if strings.Contains(item.Body, "protected") || !strings.Contains(item.Body, "public") {
+				t.Fatalf("public candidate exposed protected sources: %+v", item)
+			}
+		} else {
+			protectedCandidate = item.ID
+		}
+	}
+	publicSummary := trustAdd(t, s, AddMemoryParams{Title: "Unrestricted summary", Source: "consolidation", TrustLevel: "tool"})
+	if err := s.MarkConsolidated(protectedCandidate, publicSummary); err == nil {
+		t.Fatal("low-trust approval of a protected candidate was accepted")
+	}
+	summary := trustAdd(t, s, AddMemoryParams{Title: "Approved summary", Source: "consolidation", TrustLevel: "agent"})
+	if err := s.MarkConsolidated(protectedCandidate, summary); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := s.GetLineage(summary)
+	if err != nil || len(graph.Edges) < 4 {
+		t.Fatalf("missing approved summary lineage: %+v, %v", graph, err)
+	}
+	if _, err := s.RevokeMemory(RevokeRequest{MemoryID: protectedID, Actor: "reviewer", Reason: "withdraw source", Cascade: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetMemory(summary); err == nil || trustPeek(t, s, summary).Status != MemoryStatusRevoked {
+		t.Fatalf("approved summary remained visible: %v", err)
+	}
+}
+
 func trustAdd(t *testing.T, s *Store, p AddMemoryParams) int64 {
 	t.Helper()
 	if p.ProjectID == "" {
@@ -36,6 +105,7 @@ func trustPeek(t *testing.T, s *Store, id int64) *MemoryItem {
 }
 
 func TestTrustProvenanceAndLineage(t *testing.T) {
+	t.Setenv("OHARA_CWD", t.TempDir())
 	s := dreamTestStore(t)
 	id := trustAdd(t, s, AddMemoryParams{Title: "Repository revision", Source: "tool", OriginRevision: "abc", TrustLevel: "system",
 		EvidenceJSON: `{"commit":"abc","evidence":{"git_commit":"abc","file_path":"db.go"}}`})
@@ -78,13 +148,13 @@ func TestTrustMigration35LegacyAudit(t *testing.T) {
 		ALTER TABLE audit_log DROP COLUMN entry_hash;
 		ALTER TABLE audit_log DROP COLUMN reason;
 		INSERT INTO audit_log (obs_id, action) VALUES ('legacy', 'create');
-		DELETE FROM schema_version WHERE version = 35;`); err != nil {
+		DELETE FROM schema_version WHERE version >= 35;`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.migrate(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec("DELETE FROM schema_version WHERE version = 35"); err != nil {
+	if _, err := s.db.Exec("DELETE FROM schema_version WHERE version >= 35"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.migrate(); err != nil {
@@ -94,6 +164,25 @@ func TestTrustMigration35LegacyAudit(t *testing.T) {
 	result, err := s.VerifyAuditLog()
 	if err != nil || !result.Valid || result.LegacyEntries != 1 || result.CheckedEntries != 1 {
 		t.Fatalf("audit after v35 migration: %+v, %v", result, err)
+	}
+}
+
+func TestLegacyDreamLineageUpgrade(t *testing.T) {
+	s := dreamTestStore(t)
+	parent := trustAdd(t, s, AddMemoryParams{Title: "Parent"})
+	child := trustAdd(t, s, AddMemoryParams{Title: "Legacy dream"})
+	if _, err := s.db.Exec("UPDATE memory_items SET derived_from = ? WHERE id = ?", parent, child); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("DELETE FROM schema_version WHERE version >= 35"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.GetLineage(child)
+	if err != nil || len(edges.Edges) != 1 || edges.Edges[0].ParentID != parent || edges.Edges[0].ParentRevision != "" {
+		t.Fatalf("legacy lineage: %+v, %v", edges, err)
 	}
 }
 
@@ -183,12 +272,89 @@ func TestTrustConflictResolution(t *testing.T) {
 					*loser.SupersededBy != *resolved.WinningMemoryID || loser.ValidTo == nil || loser.SupersededAt == nil {
 					t.Fatalf("replacement not applied: %+v", loser)
 				}
+				replacements, err := s.GetSupersededBy(a)
+				if err != nil || len(replacements) != 1 || replacements[0].ID != *resolved.WinningMemoryID {
+					t.Fatalf("replacement lookup: %+v, %v", replacements, err)
+				}
 			default:
 				if loser.SupersededBy != nil || resolved.WinningMemoryID != nil {
 					t.Fatalf("non-destructive resolution replaced memory: %+v", resolved)
 				}
 			}
 		})
+	}
+}
+
+func TestTrustConflictLifecycle(t *testing.T) {
+	s := dreamTestStore(t)
+	a := trustAdd(t, s, AddMemoryParams{Title: "Path = /srv/Config"})
+	b := trustAdd(t, s, AddMemoryParams{Title: "Path = /srv/config"})
+	c := trustAdd(t, s, AddMemoryParams{Title: "Path = /srv/other"})
+	pair := func(id int64) []MemoryConflict {
+		t.Helper()
+		rows, err := s.DetectAndRecordConflicts("ledger", id)
+		if err != nil || len(rows) != 2 || rows[0].ConflictType != "value_divergence" {
+			t.Fatalf("conflicts for %d: %+v, %v", id, rows, err)
+		}
+		return rows
+	}
+	ab, ac := pair(a)[0], pair(a)[1]
+	bc := pair(b)[1]
+	resolve := func(conflict, winner int64) error {
+		_, err := s.ResolveConflict(ResolveConflictRequest{ConflictID: conflict, WinningMemoryID: winner, Action: "supersede", Actor: "reviewer"})
+		return err
+	}
+	if _, err := s.db.Exec("UPDATE memory_items SET expires_at = '2000-01-01' WHERE id = ?", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolve(ab.ID, a); err == nil {
+		t.Fatal("expired memory replaced active guidance")
+	}
+	if _, err := s.db.Exec("UPDATE memory_items SET expires_at = NULL WHERE id = ?", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolve(ab.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolve(ac.ID, a); err == nil {
+		t.Fatal("retired conflict could replace active guidance")
+	}
+	if _, err := s.RevokeMemory(RevokeRequest{MemoryID: c, Actor: "reviewer", Reason: "withdrawn"}); err != nil {
+		t.Fatal(err)
+	}
+	open, err := s.ListConflicts("ledger", "open", 10)
+	if err != nil || len(open) != 0 {
+		t.Fatalf("stale open conflicts: %+v, %v", open, err)
+	}
+	closed, err := s.ListConflicts("ledger", "resolved", 10)
+	if err != nil || len(closed) != 3 || closed[0].ID != bc.ID || closed[0].Reason != "endpoint revoked" ||
+		closed[1].ID != ac.ID || closed[1].Reason != "endpoint superseded" {
+		t.Fatalf("retired conflicts: %+v, %v", closed, err)
+	}
+}
+
+func TestTrustConflictFollowsProjectMoves(t *testing.T) {
+	s := dreamTestStore(t)
+	trustAdd(t, s, AddMemoryParams{Title: "Retries = 2"})
+	b := trustAdd(t, s, AddMemoryParams{Title: "Retries = 3"})
+	rows, err := s.DetectAndRecordConflicts("ledger", b)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("initial conflict: %+v, %v", rows, err)
+	}
+	if _, err := s.MigrateProject("ledger", "ledger-renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MergeProjects([]string{"ledger-renamed"}, "ledger-final"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListConflicts("ledger-final", "open", 10)
+	if err != nil || len(got) != 1 || got[0].ID != rows[0].ID {
+		t.Fatalf("moved conflict: %+v, %v", got, err)
+	}
+	_, err = s.ResolveConflict(ResolveConflictRequest{ConflictID: got[0].ID, Action: "keep_both", Actor: "reviewer",
+		AllowedProjects: []string{"ledger-final"}})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -359,4 +525,25 @@ func TestTrustAuditChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false, 1)
+}
+
+func TestTrustAuditSessionIDs(t *testing.T) {
+	s := dreamTestStore(t)
+	legacy := AuditLogEntry{Seq: 1, TS: trustTimestamp(), Action: "create", ObsID: "legacy", SessionID: "old"}
+	if _, err := s.db.Exec(`INSERT INTO audit_log (seq, ts, action, obs_id, session_id, entry_hash) VALUES (?, ?, ?, ?, ?, ?)`,
+		legacy.Seq, legacy.TS, legacy.Action, legacy.ObsID, legacy.SessionID, legacyAuditHash(legacy)); err != nil {
+		t.Fatal(err)
+	}
+	trustAdd(t, s, AddMemoryParams{Title: "Scoped session", SessionID: "original"})
+	verified, err := s.VerifyAuditLog()
+	if err != nil || !verified.Valid || verified.CheckedEntries != 2 || verified.LegacyHashes != 1 {
+		t.Fatalf("mixed-format audit chain: %+v, %v", verified, err)
+	}
+	if _, err := s.db.Exec("UPDATE audit_log SET session_id = 'edited' WHERE seq = 2"); err != nil {
+		t.Fatal(err)
+	}
+	verified, err = s.VerifyAuditLog()
+	if err != nil || verified.Valid || verified.InvalidSeq != 2 {
+		t.Fatalf("missing session tamper detection: %+v, %v", verified, err)
+	}
 }
